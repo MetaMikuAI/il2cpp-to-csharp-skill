@@ -36,7 +36,7 @@ Inside a shared body, types and methods come from runtime generic context (RGCTX
 ## Delegates and events
 
 - Creating a delegate: allocate the delegate type (`System.Func<A, B>_TypeInfo`), then its `.ctor(target, MethodInfo)`. The MethodInfo names the target method: a lambda (`<>c.<Outer>b__N_M`, `DisplayClass...b__K`), a local function (`<Outer>g__Name|N_M`) or an ordinary method (method group). See [closures-linq.md](closures-linq.md).
-- Invoking: a call to `DelegateType$$Invoke(d, args)` is `d(args)`. A null test on `d` that skips the call is `d?.Invoke(args)`.
+- Invoking: a call to `DelegateType$$Invoke(d, args)` is `d(args)`. Newer versions inline `Invoke`: loads of the delegate's invoke pointer, MethodInfo and target fields followed by an indirect call or jump, with `d` itself passed along. A null test on `d` that skips the call is `d?.Invoke(args)`.
 - An `add_X` / `remove_X` body that loops on `Delegate.Combine` / `Delegate.Remove` and `Interlocked.CompareExchange` is the default event accessor: restore `public event T X;`.
 
 ## Inlined callees

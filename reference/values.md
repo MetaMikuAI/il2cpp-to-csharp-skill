@@ -42,6 +42,7 @@ Placeholder `{k}` is the k-th argument after the format, in native order (boxing
 - Floats come from memory (`il2cpp_asm.py` annotates `float 0.75`) or from integer bit patterns moved into a float register (also annotated). With other tools, read the 4 or 8 bytes at the address; never round or guess a constant.
 - Compilers fold arithmetic: `x * 7` becomes `(x << 3) - x`, `x / 4` on signed ints becomes a shift with a rounding fix-up, division by other constants becomes a multiply-high. Restore the simple source operation.
 - `0f` terms in vector arithmetic usually come from an inlined vector operator (see [calls.md](calls.md)).
+- Conversions that need no instruction (narrowing a 64-bit value to a smaller integer return type, reinterpreting signedness) appear only in the declared types: `return (short)a;` can be a bare `ret`.
 
 ## Static data arrays
 

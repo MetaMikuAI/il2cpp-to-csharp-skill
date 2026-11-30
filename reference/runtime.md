@@ -60,7 +60,7 @@ A static field access loads the class's TypeInfo, may run the class-init guard, 
 - **try/finally.** The finally body is either duplicated on the normal and exceptional paths, or shared: the normal path enters it with "no exception" (0) in a register, the catch-all landing pad stores the caught managed exception in that register and jumps to the same code, and after the body a non-null saved exception is rethrown. Write the finally once.
 - **Optimizer moves around try regions.** Calls the C++ compiler proves cannot throw may sit outside the native try range, and identical tails are merged across paths: `return F(v);` at the end of a try and `return F(-1);` in a catch can become one tail call that receives v or -1. Restore one copy per source path (in the try and in the catch); a single call after the try/catch is only equivalent when the call cannot throw.
 - `lock (o) { ... }`: `Monitor.Enter(o, ref taken)`, body, then in the finally `if (taken) Monitor.Exit(o)`.
-- `using (var r = ...) { ... }`: finally with `if (r != null) r.Dispose()` (often an interface call).
+- `using (var r = ...) { ... }`: finally with `if (r != null) r.Dispose()`. The C# compiler always calls `Dispose` through `IDisposable`, so the interface dispatch says nothing about the variable's declared type: write `var` or the created type.
 - `foreach` over `List<T>`, `Dictionary<,>` and other struct enumerators: `GetEnumerator()` into a stack struct, a `MoveNext()` loop, `Current` (often inlined into a field read of the enumerator), and `Dispose()` in a finally. Over an array, `foreach` compiles to an index loop; either C# form is equivalent.
 
 ## Allocation and construction

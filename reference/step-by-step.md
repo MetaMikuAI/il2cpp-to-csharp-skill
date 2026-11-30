@@ -42,7 +42,7 @@ Work from the top of the method down:
 
 - Each branch becomes an `if` with the same condition. Write the condition exactly as the code tests it; do not invert or simplify it until the whole method is done.
 - Each loop becomes a loop with the same exit test.
-- Each managed call becomes a call with its arguments in the same order (virtual and interface calls: find the method with [calls.md](calls.md)).
+- Each managed call becomes a call with its arguments in the same order. A `vtable slot N` call is the method with `Slot: N` (on its `// RVA:` line in dump.cs) in the receiver's declared type or its base types; interface calls and delegate invokes: [calls.md](calls.md).
 - Each field read or write: find the field by offset in dump.cs.
 - Each constant: copy it exactly. Map enum values through dump.cs.
 - Code of another method that was inlined: restore the call ([calls.md](calls.md)).
