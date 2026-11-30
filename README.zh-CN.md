@@ -2,705 +2,119 @@
 
 [English](README.md)
 
-一个用于从 Unity IL2CPP 二进制中恢复可读 C# 的 skill。它内置**两个相互独立的后端**，目标相同，且使用相同的 Il2CppDumper 产物：
+用于从 Unity IL2CPP 游戏中还原方法 C# 源码的 agent skill。输入是游戏的原生二进制，以及同一构建的 [Il2CppDumper](https://github.com/Perfare/Il2CppDumper) 输出。
 
-| 后端 | 环境 | 文档 |
-|---|---|---|
-| **IDA** | IDA Pro + IDA Pro MCP | [`ida/workflow.md`](ida/workflow.md) |
-| **Ghidra** | Ghidra GUI 或 `analyzeHeadless` | [`ghidra/workflow.md`](ghidra/workflow.md) |
+它不是一键反编译器。它给 agent 提供 IL2CPP 知识、流程和工具，让 agent 一次还原一个方法，写出与原生代码行为一致的 C#。lambda、LINQ、迭代器/协程、async/UniTask 方法都能还原。证据不足的地方会明确标出来，不会去猜。
 
-它不是一键反编译器，而是帮助 agent 分析用户给出的 VA 或函数名，并在恢复 C# 时保留字符串、switch 分支、lambda、LINQ、async/coroutine 状态机和 IL2CPP 特有噪音。
+## 证据来源
 
-**后端选择：** 根目录 [`SKILL.md`](SKILL.md) 负责路由。任务模式下它会询问用户指定使用哪个后端，然后完全遵循该后端自己的 `workflow.md`；两个后端互不混用指令，因此任一工作流都不会被稀释。SKILL.md 里还有一张文档触发表，直接链接两个后端的全部文档；“仅作参考”的提问（如“lambda 怎么还原？”）无需先选后端，可直接读对应文档。
+IL2CPP 知识只写一份，各来源之间只是读取原生代码的方式不同。
 
-输出质量取决于所使用的 AI 模型能力和可用上下文。恢复代码仅供参考，应结合反编译输出、DummyDll stub 和实际运行行为进行人工核对。
+| 来源 | 需要 |
+|---|---|
+| 内置的带注释反汇编（`scripts/il2cpp_asm.py`） | Python 3，`pip install capstone`。支持安卓 ARM64 `libil2cpp.so`、Windows x64 `GameAssembly.dll` |
+| IDA Pro | IDA Pro + IDA MCP |
+| Ghidra | Ghidra GUI 或 `analyzeHeadless` |
+| 粘贴文本 | 用户从任意工具粘贴的伪 C 或汇编 |
 
-## 前置要求
-
-- **IDA 后端：** 已启用 IDA Pro MCP 的 IDA Pro。
-- **Ghidra 后端：** Ghidra（GUI 或 `analyzeHeadless`）。
-- 两者通用：Il2CppDumper 输出 —— `script.json`、`stringliteral.json`、`DummyDll/` 或 `dump.cs` —— 以及用于运行内置辅助脚本的 Python 3。
+所有来源都需要同一构建的 Il2CppDumper 输出：
+- `script.json`（必需）
+- `dump.cs` 或 `DummyDll/`
+- `stringliteral.json`
+- `il2cpp.h`
 
 ## 安装
 
-把 skill 安装到当前客户端 skills 根目录下的独立目录中。
+把仓库复制到客户端 skills 根目录下，目录名用 `il2cpp-to-csharp`。必需的是 `SKILL.md`、`reference/`、`scripts/`；客户端会读 `agents/` 时也一并带上。
 
-| 复制到 `<skill-directory>/` 的内容 |
-|---|
-| `SKILL.md`、`ida/`、`ghidra/` |
-
-根目录的 `SKILL.md` 负责任务路由——它会询问用户指定使用哪个后端，并遵循该后端的指令。`ida/` 和 `ghidra/` 两个目录一起提供；一次任务在运行时只使用其中一个后端，参考型提问则可以直接查阅任一后端的文档。
-
-### 通过 agent 安装
-
-把下面这段 prompt 发给 agent 即可，不需要提前 clone 仓库：
+也可以把下面这段话发给 agent：
 
 ```text
-请从 https://github.com/MetaMikuAI/il2cpp-to-csharp-skill 安装这个 skill 到当前客户端的 skills 根目录中。直接将仓库 clone 到 skills 根目录下，目录名取 `il2cpp-to-csharp`。如果目标目录已存在，先检查并询问我是否替换或合并。验证最终布局，并告诉我是否需要重启或开启新会话。
+请从 https://github.com/MetaMikuAI/il2cpp-to-csharp-skill 安装这个 skill 到当前客户端的 skills 根目录：直接 clone 到该目录下，目录名取 `il2cpp-to-csharp`。如果目标目录已存在，先问我是替换还是合并。验证最终布局，并告诉我是否需要重启或开新会话。
 ```
 
 ## 准备
 
-1. 在 IDA Pro 中打开 IL2CPP 二进制，通常是 `GameAssembly.dll`，并等待初始分析完成。
-2. 在当前 IDA 数据库中运行 Il2CppDumper 的 IDA 处理脚本，通常是 `ida_with_struct_py3.py`。
-3. 用 dnSpy 打开 `DummyDll/Assembly-CSharp.dll`，并将它导出为 C# 项目。这会给 agent 提供可读的类、方法、字段、枚举、泛型和 `[FieldOffset]` stub。
-4. 保留 `stringliteral.json`，需要解析字符串时提供它的本地路径。
+1. 用 Il2CppDumper 处理游戏二进制和 `global-metadata.dat`，保留输出目录。
+2. 选一个证据来源：
+   - **没有反汇编器：** `pip install capstone`，不需要别的准备。
+   - **IDA：** 打开二进制，等自动分析结束，运行 Il2CppDumper 的 `ida_with_struct_py3.py`，再启用 IDA MCP。
+   - **Ghidra：** 用 `scripts/ghidra/ApplyIl2CppSymbols.java` 建工程（见 `reference/evidence-ghidra.md`）。
+3. 可选：用 dnSpy 打开 `DummyDll/Assembly-CSharp.dll` 并导出为 C# 工程。skill 往这个工程里写代码时，会保留其中的特性标注。
 
 ## 用法
 
-将本 skill 安装为 `il2cpp-to-csharp`，然后让 agent 每次恢复一个函数：
-
 ```text
-使用 $il2cpp-to-csharp 恢复 <地址或名称>。
-<IDA 或 Ghidra> 已就绪。stringliteral.json 位于 <路径>。DummyDll 存根项目位于 <路径>。
+使用 $il2cpp-to-csharp 还原 Ns.Type.Method。
+二进制：<GameAssembly.dll 或 libil2cpp.so 的路径>。Il2CppDumper 输出：<目录>。
 ```
 
-地址可以是 VA（`0x180000000`）、RVA（`rva:0x123456`）或函数名。使用 Ghidra 后端时，额外提供项目路径、项目名称和程序名称。
+方法可以用名称、RVA（`0x123456`）或 VA 指定。用 IDA 或 Ghidra 时，说明哪个已就绪；用 Ghidra 还要给出工程位置、工程名和程序名。
+
+agent 的流程是：
+1. 取出方法本体，以及编译器生成的辅助方法；
+2. 去掉 IL2CPP 运行时的样板代码；
+3. 写出 C#；
+4. 用 `scripts/reconcile.py` 对账：原生代码用到的每个托管调用、字符串和类型，都要在 C# 里有着落。
+
+没能确定的地方会标成 `/* HOLE: ... */`。
 
 ## 示例
 
-### 例 1
+下面这个方法的被调方被内联了。原生代码（安卓 ARM64，由 `scripts/il2cpp_asm.py` 加注释）：
 
-IDA
-
-```C#
-// local variable allocation has failed, the output may be wrong!
-Cysharp_Threading_Tasks_UniTaskVoid_o ResultScene_UI_ResultSceneSavePannel__OverrideSave(
-        ResultScene_UI_ResultSceneSavePannel_o *this,
-        int32_t index,
-        const MethodInfo *method)
-{
-  ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16_o stateMachine; // [rsp+20h] [rbp-38h] BYREF
-
-  if ( !byte_18440B475 )
-  {
-    sub_18033D260(
-      &Method_Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_Start_ResultSceneSavePannel__OverrideSave_d__16___,
-      *(_QWORD *)&index);
-    byte_18440B475 = 1;
-  }
-  memset(&stateMachine.fields.__1__state + 1, 0, 44);
-  sub_18033CD60(&stateMachine.fields.__t__builder, 0LL);
-  stateMachine.fields.__4__this = this;
-  sub_18033CD60(&stateMachine.fields.__4__this, this);
-  stateMachine.fields.index = index;
-  stateMachine.fields.__1__state = -1;
-  Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder__Start_ResultSceneSavePannel__OverrideSave_d__16_(
-    (Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_o)&stateMachine.fields.__t__builder,
-    &stateMachine,
-    Method_Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_Start_ResultSceneSavePannel__OverrideSave_d__16___);
-  return 0;
-}
-
-
-void ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16__MoveNext(
-        ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16_o *this,
-        const MethodInfo *method)
-{
-  struct ResultScene_UI_ResultSceneSavePannel_o *_4__this; // rdi
-  __int64 v4; // rdx
-  __int64 v5; // rcx
-  __int64 v6; // rdx
-  struct Cysharp_Threading_Tasks_UniTask_Awaiter_o v7; // xmm6
-  __int64 v8; // rdx
-  __int64 v9; // rcx
-  __int64 v10; // rsi
-  __int64 v11; // rax
-  struct Cysharp_Threading_Tasks_CompilerServices_IStateMachineRunner_o *runner; // r8
-  __int64 v13; // rax
-  Cysharp_Threading_Tasks_UniTask_o u__1; // [rsp+30h] [rbp-28h] BYREF
-
-  if ( !byte_18440BEC7 )
-  {
-    sub_18033D260(
-      &Method_Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_AwaitUnsafeOnCompleted_UniTask_Awaiter__ResultSceneSavePannel__OverrideSave_d__16___,
-      method);
-    byte_18440BEC7 = 1;
-  }
-  _4__this = this->fields.__4__this;
-  if ( !this->fields.__1__state )
-  {
-    u__1 = (Cysharp_Threading_Tasks_UniTask_o)this->fields.__u__1;
-    this->fields.__u__1 = 0LL;
-    this->fields.__1__state = -1;
-LABEL_5:
-    sub_180406670(&u__1, 0LL);
-    if ( !_4__this )
-      sub_18033D420(v5, v4);
-    DEYU_AdpUISystem_PanelCollection_UIPanelBaseImpl__ClosePanel(
-      (DEYU_AdpUISystem_PanelCollection_UIPanelBaseImpl_o *)_4__this,
-      0LL);
-    this->fields.__1__state = -2;
-    sub_1804065D0(&this->fields.__t__builder, 0LL);
-    return;
-  }
-  if ( !_4__this )
-    sub_18033D420(this, method);
-  _4__this->fields.m_BlockSubPanelCommand = 1;
-  DEYU_AdpUISystem_PanelCollection_UIPanelBaseImpl__HidePanel(
-    (DEYU_AdpUISystem_PanelCollection_UIPanelBaseImpl_o *)_4__this,
-    0LL);
-  u__1 = *ResultScene_UI_ResultSceneSavePannel__SavePlayerDataCoreAsync(&u__1, _4__this, this->fields.index, 0LL);
-  sub_18033CD60(&u__1, 0LL);
-  v7 = (struct Cysharp_Threading_Tasks_UniTask_Awaiter_o)u__1;
-  if ( !byte_18440B3D8 )
-  {
-    sub_18033D260(&Cysharp_Threading_Tasks_IUniTaskSource_TypeInfo, v6);
-    byte_18440B3D8 = 1;
-  }
-  if ( !v7.fields.task.fields.source
-    || (unsigned int)sub_180004110(
-                       0LL,
-                       Cysharp_Threading_Tasks_IUniTaskSource_TypeInfo,
-                       v7.fields.task.fields.source,
-                       (unsigned int)_mm_extract_epi16((__m128i)v7, 4)) )
-  {
-    goto LABEL_5;
-  }
-  this->fields.__1__state = 0;
-  this->fields.__u__1 = v7;
-  sub_18033CD60(&this->fields.__u__1, 0LL);
-  v10 = Method_Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_AwaitUnsafeOnCompleted_UniTask_Awaiter__ResultSceneSavePannel__OverrideSave_d__16___;
-  if ( !byte_18440BF77 )
-  {
-    sub_18033D260(&Cysharp_Threading_Tasks_CompilerServices_IStateMachineRunner_TypeInfo, v8);
-    byte_18440BF77 = 1;
-  }
-  if ( !this->fields.__t__builder.fields.runner )
-  {
-    v11 = *(_QWORD *)(*(_QWORD *)(v10 + 56) + 8LL);
-    if ( (*(_BYTE *)(v11 + 306) & 1) == 0 )
-      v11 = sub_180365730(*(_QWORD *)(*(_QWORD *)(v10 + 56) + 8LL));
-    if ( !*(_DWORD *)(v11 + 224) )
-      il2cpp_runtime_class_init(v11);
-    (*(void (__fastcall **)(ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16_o *, struct Cysharp_Threading_Tasks_CompilerServices_AsyncUniTaskVoidMethodBuilder_o *, _QWORD))(**(_QWORD **)(v10 + 56) + 8LL))(
-      this,
-      &this->fields.__t__builder,
-      **(_QWORD **)(v10 + 56));
-  }
-  runner = this->fields.__t__builder.fields.runner;
-  if ( !runner )
-    sub_18033D420(v9, v8);
-  v13 = sub_180002C50(0LL, Cysharp_Threading_Tasks_CompilerServices_IStateMachineRunner_TypeInfo, runner);
-  sub_180406800(&u__1, v13, *(_QWORD *)(*(_QWORD *)(v10 + 56) + 24LL));
-}
+```text
+4d2aec  cbz     x0, #0x4d2b08
+4d2af0  ldr     w8, [x0, #0x18]
+4d2af4  cmp     w8, w1
+4d2af8  b.gt    #0x4d2b0c
+4d2afc  str     w1, [x0, #0x20]
+...
+4d2b10  ldr     x0, [x0, #0x4c8]    ; System.ArgumentOutOfRangeException_TypeInfo
+4d2b24  ldr     x0, [x0, #0x4d0]    ; string "value"
+4d2b38  bl      #0x6366b8           ; System.ArgumentOutOfRangeException$$.ctor
+4d2b40  ldr     x0, [x0, #0x4d8]    ; Method$Corpus.Bag.set_Limit()
+4d2b50  bl      #0x44a7dc           ; sub_44a7dc
 ```
 
-GPT 5.5 (Codex)
-
-```C#
-private async UniTaskVoid OverrideSave(int index)
-{
-    m_BlockSubPanelCommand = true;
-    HidePanel();
-
-    await SavePlayerDataCoreAsync(index);
-
-    ClosePanel();
-}
-```
-
-Opus 4.6 (Copilot)
-
-```C#
-private async UniTaskVoid OverrideSave(int index) // By Opus 4.7
-{
-    this.m_BlockSubPanelCommand = true;
-    HidePanel();
-    await SavePlayerDataCoreAsync(index);
-    ClosePanel();
-}
-```
-
-mimo-v2.5-pro (Claude Code)
-
-```C#
-// ResultScene.UI.ResultSceneSavePannel
-public async UniTaskVoid OverrideSave(int index)
-{
-    m_BlockSubPanelCommand = true;
-    HidePanel();
-
-    await SavePlayerDataCoreAsync(index);
-
-    ClosePanel();
-}
-```
-
-DeepSeek v4 pro (Claude Code) 重试一次
-
-```C#
-async UniTaskVoid OverrideSave(int index)
-{
-    m_BlockSubPanelCommand = true;
-    HidePanel();
-    await SavePlayerDataCoreAsync(index);
-    ClosePanel();
-}
-```
-
-Gemini 3.1 Pro (Copilot)
-
-```C#
-private async UniTaskVoid OverrideSave(int index)
-{
-    this.m_BlockSubPanelCommand = true;
-    base.HidePanel();
-    await this.SavePlayerDataCoreAsync(index);
-    base.ClosePanel();
-}
-```
-
-### 例 2
-
-GPT 5.5 (Codex)
-
-```C#
-protected override IEnumerator OnPositiveBuffExecute(SpellExecutionContext spellExecutionContext)
-{
-    List<int> targetSeats = EventManager.Instance
-        .TargetTablesAny(1000)
-        .Except(EventManager.Instance.TargetTablesGuests(1000))
-        .ToList();
-
-    if (targetSeats.Count <= 0)
-        yield break;
-
-    List<NormalGuest> allNGuests = DataBaseCharacter.GetAllNormalGuests()
-        .Where(x => /* __c.<OnPositiveBuffExecute>b__15_0, predicate not resolved by IDA MCP */ true)
-        .ToList();
-
-    GuestsManager guestManager = GuestsManager.Instance;
-
-    Vector3 guestPosition = spellExecutionContext.GuestPosition.Value;
-    Vector3 tablePosition = spellExecutionContext.GuestsController.DeskCode == -1
-        ? default
-        : GetGuestTable(spellExecutionContext.GuestsController.DeskCode);
-
-    Vector3 aliceHand = guestPosition + new Vector3(
-        tablePosition.x > guestPosition.x ? handOffset.x : -handOffset.x,
-        handOffset.y,
-        0f);
-
-    bool dollEnd = false;
-
-    PlayAudio(rewardSFX);
-
-    foreach (int seat in targetSeats)
-    {
-        GameObject doll = Instantiate(rewardDoll);
-        doll.transform.position = aliceHand;
-
-        UIElementCluster uiElementCluster = doll.GetComponent<UIElementCluster>();
-
-        Vector3 targetPosition = GetGuestTable(seat) + new Vector3(0f, -0.75f, 0f);
-        uiElementCluster.GetObject<SpriteRenderer>(0).flipX = targetPosition.x > aliceHand.x;
-
-        EventManager.Instance.StartCoroutine(SetLinenear(doll, uiElementCluster, seat));
-        EventManager.Instance.StartCoroutine(
-            LerpPosition(doll.transform, () => targetPosition, 1f));
-    }
-
-    yield return UnityCoroutineExtension.OneSecondDelay;
-
-    dollEnd = true;
-
-    yield return UnityCoroutineExtension.OneSecondDelay;
-
-    IEnumerator SetLinenear(GameObject doll, UIElementCluster uiElementCluster, int seat)
-    {
-        LineRenderer lineRenderer = uiElementCluster.GetObject<LineRenderer>(0);
-        lineRenderer.SetPosition(1, aliceHand);
-
-        while (!dollEnd)
-        {
-            Vector3 position = doll.transform.position;
-            lineRenderer.SetPosition(0, position + new Vector3(0f, 0.5f, 0f));
-            yield return null;
-        }
-
-        Animator animator = doll.GetComponent<Animator>();
-
-        if (EventManager.Instance.ShouldSkip)
-        {
-            animator.Play("AliceRewardDoll2");
-            yield return UnityCoroutineExtension.HalfSecondDelay;
-        }
-        else
-        {
-            animator.Play("AliceRewardDoll1");
-
-            SpriteMask mask1 = uiElementCluster.GetObject<SpriteMask>(0);
-            SpriteMask mask2 = uiElementCluster.GetObject<SpriteMask>(1);
-
-            NormalGuest guest1 = allNGuests.RandomSelectOne();
-            NormalGuest guest2 = allNGuests.RandomSelectOne();
-            SpriteRenderer dollSprite = uiElementCluster.GetObject<SpriteRenderer>(0);
-
-            mask1.sprite = guest1.CharacterPixel.m_AnimatedSprites[1];
-            mask2.sprite = guest2.CharacterPixel.m_AnimatedSprites[1];
-
-            yield return UnityCoroutineExtension.QuarterSecondDelay;
-
-            dollSprite.maskInteraction = SpriteMaskInteraction.VisibleInsideMask;
-
-            yield return UnityCoroutineExtension.HalfSecondDelay;
-
-            guestManager.SpawnNormalGuestGroup(
-                new[] { guest1, guest2 },
-                doll.transform.position,
-                GuestGroupController.LeaveType.Fading,
-                seat,
-                false);
-
-            yield return UnityCoroutineExtension.QuarterSecondDelay;
-        }
-
-        Destroy(doll);
-    }
-}
-```
-
-Opus 4.7 (Copilot)
-
-```C#
-protected override IEnumerator OnPositiveBuffExecute(SpellExecutionContext spellExecutionContext) // By Opus 4.7
-{
-    // NOTE(By Opus 4.7): cached __c.<OnPositiveBuffExecute>b__15_0 - Where predicate body
-    // not directly resolvable from IDA (Method$ pointer indirection); preserved as
-    // a placeholder lambda. Heuristic: filters unsuitable guests for the reward duo.
-    List<NormalGuest> allNGuests = DataBaseCharacter.GetAllNormalGuests()
-        .Where(g => /* TODO(By Opus 4.7): unresolved __c.<OnPositiveBuffExecute>b__15_0 */ true)
-        .ToList();
-    GuestsManager guestManager = MonoSingleton<GuestsManager>.Instance;
-
-    Vector3 guestPos = spellExecutionContext.GuestPosition.Value;
-    float xOffset;
-    SpecialGuestsController guestsController = spellExecutionContext.GuestsController;
-    if (guestsController.DeskCode == -1
-        || GetGuestTable(guestsController.DeskCode).x > spellExecutionContext.GuestPosition.Value.x)
-    {
-        xOffset = this.handOffset.x;
-    }
-    else
-    {
-        xOffset = -this.handOffset.x;
-    }
-    Vector3 aliceHand = new Vector3(
-        guestPos.x + xOffset,
-        guestPos.y + this.handOffset.y,
-        guestPos.z + 0f);
-    bool dollEnd = false;
-
-    PlayAudio(this.rewardSFX);
-
-    List<int> tablesToReward = EventManager.Instance.TargetTablesAny(1000)
-        .Except(EventManager.Instance.TargetTablesGuests(1000))
-        .ToList();
-    if (tablesToReward.Count <= 0)
-        yield break;
-
-    foreach (int seat in tablesToReward)
-    {
-        int capturedSeat = seat;
-        GameObject doll = Instantiate(this.rewardDoll);
-        UIElementCluster uiElementCluster = doll.GetComponent<UIElementCluster>();
-        doll.transform.position = aliceHand;
-
-        Vector3 tablePos = GetGuestTable(capturedSeat);
-        Vector3 capturedTarget = new Vector3(
-            tablePos.x + 0f,
-            tablePos.y - 0.75f,
-            tablePos.z + 0f);
-
-        uiElementCluster.GetObject<SpriteRenderer>(0).flipX = capturedTarget.x > aliceHand.x;
-
-        EventManager.Instance.StartCoroutine(SetLinenear_1(doll, uiElementCluster, capturedSeat));
-        // original: <>c__DisplayClass15_1.<OnPositiveBuffExecute>b__2 returns capturedTarget
-        EventManager.Instance.StartCoroutine(
-            LerpPosition(doll.transform, () => capturedTarget, 1f));
-    }
-
-    yield return UnityCoroutineExtension.OneSecondDelay;
-    dollEnd = true;
-    yield return UnityCoroutineExtension.OneSecondDelay;
-    yield break;
-
-    // original: <OnPositiveBuffExecute>g__SetLinenear_1|15_1 (iterator state machine)
-    IEnumerator SetLinenear_1(GameObject doll, UIElementCluster uiElementCluster, int seat)
-    {
-        LineRenderer lineRenderer = uiElementCluster.GetObject<LineRenderer>(0);
-        lineRenderer.SetPosition(1, aliceHand);
-
-        while (!dollEnd)
-        {
-            Vector3 dollPos = doll.transform.position;
-            lineRenderer.SetPosition(0, new Vector3(
-                dollPos.x + 0f,
-                dollPos.y + 0.5f,
-                dollPos.z + 0f));
-            yield return null;
-        }
-
-        Animator animator = doll.GetComponent<Animator>();
-        // NOTE(By Opus 4.7): BYTE4(EventManager.Instance[40].monitor) - an unresolved
-        // boolean field on EventManager that picks between the two reward animations.
-        if (/* TODO(By Opus 4.7): unresolved EventManager flag */ false)
-        {
-            animator.Play("AliceRewardDoll2");
-            yield return UnityCoroutineExtension.HalfSecondDelay;
-        }
-        else
-        {
-            animator.Play("AliceRewardDoll1");
-            SpriteMask spriteMask1 = uiElementCluster.GetObject<SpriteMask>(0);
-            SpriteMask spriteMask2 = uiElementCluster.GetObject<SpriteMask>(1);
-            NormalGuest guest1 = allNGuests.RandomSelectOne();
-            NormalGuest guest2 = allNGuests.RandomSelectOne();
-            SpriteRenderer dollSprite = uiElementCluster.GetObject<SpriteRenderer>(0);
-
-            // NOTE(By Opus 4.7): NormalGuest vtable slot 6 returning an object whose
-            // field at +0x28 (relative to its Fields) is a Sprite. Mapped here as a
-            // portrait-style accessor; concrete member name unresolved.
-            spriteMask1.sprite = guest1.GetVisual()/* TODO(By Opus 4.7): vtable._6 */.Sprites[0];
-            spriteMask2.sprite = guest2.GetVisual()/* TODO(By Opus 4.7): vtable._6 */.Sprites[0];
-
-            yield return UnityCoroutineExtension.QuarterSecondDelay;
-            dollSprite.maskInteraction = SpriteMaskInteraction.VisibleInsideMask;
-            yield return UnityCoroutineExtension.HalfSecondDelay;
-
-            guestManager.SpawnNormalGuestGroup(
-                new NormalGuest[] { guest1, guest2 },
-                doll.transform.position,
-                true,
-                seat,
-                false);
-            yield return UnityCoroutineExtension.QuarterSecondDelay;
-        }
-
-        UnityEngine.Object.Destroy(doll);
-    }
-}
-```
-
-mimo-v2.5-pro (Claude Code)
-
-```C#
-// GameData.Core.Collections.NightSceneUtility.SkillCollection.Spell_Alice
-public override IEnumerator OnPositiveBuffExecute(SpellExecutionContext spellExecutionContext)
-{
-    // State machine: _OnPositiveBuffExecute_d__15
-    // Captures: this, spellExecutionContext
-    // (coroutine body below)
-    yield return null; // placeholder — see MoveNext
-}
-
-
-// Spell_Alice.OnPositiveBuffExecute (coroutine body)
-private IEnumerator OnPositiveBuffExecuteCoroutine(SpellExecutionContext spellExecutionContext)
-{
-    var closure = new DisplayClass15_0();
-    closure._this = this;
-
-    // Get empty tables (target tables minus occupied tables)
-    var emptyTables = EventManager.Instance.TargetTablesAny(1000, null, null)
-        .Except(EventManager.Instance.TargetTablesGuests(1000, null, null))
-        .ToList();
-
-    if (emptyTables.Count <= 0)
-        yield break;
-
-    // Get all normal guests and filter
-    closure.allNGuests = DataBaseCharacter.GetAllNormalGuests()
-        .Where(/* b__15_0: predicate — likely guest.IsNormal / guest.IsSeated check */)
-        .ToList();
-
-    closure.guestManager = GuestsManager.Instance;
-
-    // Calculate Alice's hand position with directional offset
-    var guestPos = spellExecutionContext.GuestPosition.Value;
-    var deskCode = spellExecutionContext.GuestsController.DeskCode;
-
-    float xOffset;
-    if (deskCode == -1 || GetGuestTable(deskCode).x > guestPos.x)
-        xOffset = this.offsetX;  // field at +0x28 (offset 10 from base)
-    else
-        xOffset = -this.offsetX;
-
-    closure.aliceHand = new Vector3(
-        guestPos.x + xOffset,
-        guestPos.y + this.offsetY,  // field at +0x2C (offset 11 from base)
-        guestPos.z);
-
-    closure.dollEnd = false;
-
-    PlayAudio(this.audioClip);  // field at +0x30 (offset 6 from base)
-
-    foreach (var tableIndex in emptyTables)
-    {
-        // Spawn doll prefab at aliceHand position
-        var doll = Instantiate(this.dollPrefab);  // field at +0x20 (offset 4 from base)
-        doll.transform.position = closure.aliceHand;
-
-        var uiCluster = doll.GetComponent<UIElementCluster>();
-        var dollSprite = uiCluster.GetObject<SpriteRenderer>(0);
-        var guestTablePos = GetGuestTable(tableIndex);
-        var targetPos = new Vector3(guestTablePos.x, guestTablePos.y - 0.75f, guestTablePos.z);
-
-        // Flip sprite based on direction
-        dollSprite.flipX = targetPos.x > closure.aliceHand.x;
-
-        // Start line-drawing coroutine
-        EventManager.Instance.StartCoroutine(
-            SetLinenear(closure, doll, uiCluster, tableIndex));
-
-        // Start movement coroutine (LerpPosition)
-        EventManager.Instance.StartCoroutine(
-            LerpPosition(doll.transform, () => /* b__2: returns targetPos */));
-    }
-
-    yield return UnityCoroutineExtension.OneSecondDelay;
-
-    closure.dollEnd = true;
-    yield return UnityCoroutineExtension.OneSecondDelay;
-}
-
-// Spell_Alice.DisplayClass15_0.SetLinenear (local function / coroutine)
-private IEnumerator SetLinenear(GameObject doll, UIElementCluster uiElementCluster, int seat)
-{
-    // State machine: _SetLinenear_1_d
-    var lineRenderer = uiElementCluster.GetObject<LineRenderer>(0);
-    lineRenderer.SetPosition(1, this.aliceHand);
-
-    while (!this.dollEnd)
-    {
-        var dollPos = doll.transform.position;
-        lineRenderer.SetPosition(0, new Vector3(dollPos.x, dollPos.y + 0.5f, dollPos.z));
-        yield return null;
-    }
-
-    // Get animator and play appropriate animation
-    var animator = doll.GetComponent<Animator>();
-
-    if (/* game state condition — checks a boolean field on EventManager */)
-    {
-        animator.Play("w");  // StringLiteral_4133
-        yield return UnityCoroutineExtension.HalfSecondDelay;
-    }
-    else
-    {
-        animator.Play("u");  // StringLiteral_4126
-
-        // Set up sprite masks with random guest portraits
-        var mask1 = uiElementCluster.GetObject<SpriteMask>(0);
-        var mask2 = uiElementCluster.GetObject<SpriteMask>(1);
-
-        var guest1 = allNGuests.RandomSelectOne();
-        var guest2 = allNGuests.RandomSelectOne();
-
-        var dollSprite = uiElementCluster.GetObject<SpriteRenderer>(0);
-
-        // Access guest sprite via vtable slot 6
-        var spriteData1 = guest1./* vtable._6 */();
-        if (spriteData1 != null && spriteData1.Length > 1)
-            mask1.sprite = spriteData1[1];
-
-        var spriteData2 = guest2./* vtable._6 */();
-        if (spriteData2 != null && spriteData2.Length > 1)
-            mask2.sprite = spriteData2[1];
-
-        yield return UnityCoroutineExtension.QuarterSecondDelay;
-
-        // Set mask interaction and wait
-        dollSprite.maskInteraction = SpriteMaskInteraction.VisibleInsideMask;
-        yield return UnityCoroutineExtension.HalfSecondDelay;
-
-        // Spawn guest group at doll position
-        var guests = new NormalGuest[] { guest1, guest2 };
-        var dollPosition = doll.transform.position;
-        guestManager.SpawnNormalGuestGroup(guests, dollPosition, true, seat, false);
-
-        yield return UnityCoroutineExtension.QuarterSecondDelay;
-    }
-
-    // Cleanup
-    Destroy(doll);
-}
-```
-
-### 例 3 — Ghidra 后端
-
-用 Ghidra 后端查询例 1 的同一个 `OverrideSave` 方法（与 IDA 后端最终收敛到同一份源码）：
-
-```bash
-python3 scripts/ghidra_query.py query \
-  --project-location /path/to/ghidra-projects \
-  --project-name game \
-  --program UnityFramework \
-  decompile name:ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16__MoveNext
-```
-
-Ghidra 反编译 C（摘自完整 `decompile.c`，省略类初始化保护和 builder 脚手架）
-
-```c
-void ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16__MoveNext
-          (ResultScene_UI_ResultSceneSavePannel__OverrideSave_d__16_o *this, MethodInfo *method)
-
-{
-  Cysharp_Threading_Tasks_UniTask_o u__1;
-
-  if (this->fields.__1__state == 0) {
-    u__1 = this->fields.__u__1;
-    this->fields.__u__1 = 0;
-    this->fields.__1__state = -1;
-LAB_00123456:
-    UniTask_Awaiter__GetResult(&u__1);
-    ResultScene_UI_ResultSceneSavePannel__ClosePanel(this->fields.__4__this, 0);
-    this->fields.__1__state = -2;
-    return;
-  }
-  this->fields.__4__this->fields.m_BlockSubPanelCommand = 1;
-  ResultScene_UI_ResultSceneSavePannel__HidePanel(this->fields.__4__this, 0);
-  ResultScene_UI_ResultSceneSavePannel__SavePlayerDataCoreAsync
-            (&u__1, this->fields.__4__this, this->fields.index, 0);
-  if (UniTask_Awaiter__IsCompleted(&u__1) == 0) {
-    this->fields.__1__state = 0;
-    this->fields.__u__1 = u__1;
-    AsyncUniTaskVoidMethodBuilder__AwaitUnsafeOnCompleted(&this->fields.__t__builder, &u__1, this);
-    return;
-  }
-  goto LAB_00123456;
-}
-```
-
-恢复结果（与例 1 相同 —— 两个后端收敛到同一份源码）：
+`sub_44a7dc` 接收新建的异常对象和一个 MethodInfo，并且不返回，所以它是抛异常的 helper。这段代码直接写了 `Bag` 的私有字段，抛出的异常又挂在 `Bag.set_Limit()` 名下，说明 setter 被内联了。还原结果：
 
 ```csharp
-private async UniTaskVoid OverrideSave(int index)
+public static void SetLimit(Bag b, int n)
 {
-    m_BlockSubPanelCommand = true;
-    HidePanel();
-    await SavePlayerDataCoreAsync(index);
-    ClosePanel();
+    b.Limit = n;
 }
 ```
 
-以上名称与地址仅为示例占位，与 skill 的约定一致；真实分析时以当前二进制的 Ghidra 输出为准。
+## 目录
 
-## 仓库结构
-
+```text
+SKILL.md                     入口：输入、证据来源、流程、硬规则、触发表
+reference/
+  evidence-asm.md            如何读 scripts/il2cpp_asm.py 的输出；调用约定
+  evidence-ida.md            IDA MCP 工具、命名、伪 C 噪音
+  evidence-ghidra.md         Ghidra 建工程与查询
+  runtime.md                 对象布局、运行时 helper、检查、异常、静态字段
+  calls.md                   虚调用/接口调用/泛型共享、委托、内联、相同代码折叠
+  closures-linq.md           lambda、闭包、局部函数、LINQ
+  state-machines.md          迭代器、协程、async/UniTask
+  values.md                  字符串、格式化、switch、枚举、常量、结构体
+  output.md                  返回什么、怎么写
+  step-by-step.md            单个方法的固定步骤
+scripts/
+  il2cpp_asm.py              单个方法的带注释反汇编（需要 capstone）
+  reconcile.py               用原生证据核对还原出的 C#
+  query_script_json.py       在 script.json 里查方法
+  lookup_strings.py          在 stringliteral.json 里查字符串字面量
+  field_offset.py            把反编译器的伪数组噪音换算成偏移
+  ghidra/                    Ghidra headless 包装脚本与符号导入
+agents/openai.yaml           供需要它的客户端使用的显示信息
 ```
-SKILL.md               路由器：模式选择 + 共享规则 + 文档触发表（从这里开始）
-scripts/               共享工具：lookup_strings.py、field_offset.py、query_script_json.py
-ida/                   IDA 后端
-  workflow.md          IDA 工作流：ida-usage.md、ida-quirks.md、strings.md、
-                       helpers.md、compiler-patterns.md
-ghidra/                Ghidra 后端
-  workflow.md          Ghidra 工作流：ghidra-setup.md、ghidra-query.md、
-                       ghidra-quirks.md、strings.md、helpers.md、
-                       string-formatting.md、lambdas-closures.md、linq-generics.md、
-                       coroutines.md、async.md、runtime-exceptions.md、
-                       runtime-memory.md、scripts/、agents/
-```
 
-共享脚本从根目录 `scripts/` 运行。Ghidra 专用脚本位于 `ghidra/scripts/`；请从 `ghidra/` 目录内运行。
+## 限制
+
+输出质量取决于模型能力，也取决于证据是否完整。内置反汇编支持 64 位 ELF（ARM64、x86-64）和 64 位 PE；32 位 ARM 或 iOS Mach-O 请用 IDA、Ghidra 或粘贴文本。还原出的代码是重建结果，使用前请对照原生代码、dump 和游戏的实际行为核对。
+
+## 许可
+
+MIT

@@ -1,0 +1,4 @@
+interface:
+  display_name: "IL2CPP to C#"
+  short_description: "Restore Unity IL2CPP methods to C# from native code and Il2CppDumper output"
+  default_prompt: "Use $il2cpp-to-csharp to restore this IL2CPP method as C#."
