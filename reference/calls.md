@@ -29,7 +29,7 @@ The method is the interface member whose `Slot:` (in the interface's dump.cs dec
 
 ## Shared generic code
 
-All instantiations over reference types share one body, which Il2CppDumper names with `object` (`Enumerable$$Where<object>`, `List<object>$$Add`). Value-type instantiations get their own bodies. The real instantiation is named by the MethodInfo passed as the last argument (`Method$System.Linq.Enumerable.Where<NormalGuest>()`), by TypeInfo slots, or by the delegate type. Restore with the real type arguments, not `object`.
+All instantiations over reference types share one body, which Il2CppDumper names with `object` (`Enumerable$$Where<object>`, `List<object>$$Add`). Value-type instantiations get their own bodies. The real instantiation is named by the MethodInfo passed as the last argument (`Method$System.Linq.Enumerable.Where<Enemy>()`), by TypeInfo slots, or by the delegate type. Restore with the real type arguments, not `object`.
 
 Inside a shared body, types and methods come from runtime generic context (RGCTX) tables reached through the MethodInfo or the class; their entries are not named by the dump. Restore the generic operation (`new T()`, `default(T)`, `typeof(T)`, a call on `T`) from how the loaded value is used, and keep type parameters from the dump declaration. Do not invent constraints.
 

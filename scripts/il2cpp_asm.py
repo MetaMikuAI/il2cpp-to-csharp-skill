@@ -45,10 +45,12 @@ class Image:
         self.imports = {}       # rva of pointer slot -> imported name
         self.plt = {}           # rva of PLT stub -> imported name
         self.ptr = {}           # rva of pointer slot -> target rva (relocations)
-        self.pdata = None       # sorted [(begin, end)] (PE)
+        self.pdata = None       # sorted [(begin, end, unwind info)] (PE)
         if self.data[:4] == b'\x7fELF':
+            self.format = 'elf'
             self._elf()
         elif self.data[:2] == b'MZ':
+            self.format = 'pe'
             self._pe()
         else:
             sys.exit('unsupported binary format (expected ELF or PE)')
@@ -196,7 +198,12 @@ class Image:
                 p += 20
         prva, psz = dirs[3]
         if psz:
-            self.pdata = sorted(struct.unpack('<II', self.read(prva + 12 * i, 8)) for i in range(psz // 12))
+            self.pdata = sorted(struct.unpack('<III', self.read(prva + 12 * i, 12)) for i in range(psz // 12))
+
+    def chained(self, entry):
+        """A .pdata entry whose unwind info continues the previous function (UNW_FLAG_CHAININFO)."""
+        b = self.read(entry[2] & ~1, 1)
+        return bool(b) and b[0] >> 3 & 4 != 0
 
 
 def rip_target(ins):
@@ -230,6 +237,14 @@ class Meta:
         return ms[0]['Name'] + (f' (+{len(ms) - 1} identical-code aliases)' if len(ms) > 1 else '')
 
 
+GENERIC_ARGS = re.compile(r'(?<=\w)<[^<>]*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>[^<>]*)*>')
+
+
+def type_key(name):
+    """'Ns.List<int>' and 'List<T>' -> 'Ns.List', 'List'; '<>c__DisplayClass5_0' and '<Run>d__3' stay as they are."""
+    return GENERIC_ARGS.sub('', name)
+
+
 class Dump:
     """dump.cs: declarations by RVA and field lists by type."""
     RVA = re.compile(r'^\t// RVA: 0x([0-9A-F]+) .*?(?:Slot: (\d+))?$')
@@ -246,8 +261,8 @@ class Dump:
             elif not line.startswith('\t') and re.search(r'\b(class|struct|interface|enum) ', line) and '//' in line:
                 header = line.split(' // ')[0]
                 fields = []
-                m = re.search(r'\b(?:class|struct|interface|enum) (\S+)', header)
-                key = (ns + '.' if ns else '') + m.group(1).split('<')[0] if m else None
+                m = re.search(r'\b(?:class|struct|interface|enum) (.+?)(?: : .*)?$', header)
+                key = (ns + '.' if ns else '') + type_key(m.group(1).strip()) if m else None
                 if key:
                     self.types.setdefault(key, (header, fields))
             elif line == '\t// Fields':
@@ -269,8 +284,20 @@ class Dump:
                     text += f'   // vtable slot {m.group(2)}'
                 self.decl.setdefault(int(m.group(1), 16), []).append((header, attrs, text))
 
+    def declaration(self, rva, managed_name):
+        """The dump.cs declaration of this method among all methods sharing the address."""
+        decls = self.decl.get(rva, [])
+        owner, _, method = managed_name.partition('$$')
+        owner = type_key(owner).split('.')[-1]
+        method = type_key(method)
+        for d in decls:
+            header = type_key(d[0])
+            if re.search(rf'[ .]{re.escape(owner)}(?: |$)', header) and re.search(rf'(?:^|[ .]){re.escape(method)}[(<]', d[2]):
+                return d
+        return decls[0] if len(decls) == 1 else None
+
     def type_of(self, managed_name):
-        owner = managed_name.split('$$')[0]
+        owner = type_key(managed_name.split('$$')[0])
         if owner in self.types:
             return self.types[owner]
         # nested types are printed as Outer.Inner under the outer type's namespace or an empty one
@@ -333,7 +360,7 @@ def class_layout(header_path, img):
     # exported one-instruction accessors reveal the real offsets of a few late fields
     probes = {'il2cpp_class_get_rank': 'rank', 'il2cpp_class_get_flags': 'flags',
               'il2cpp_class_get_type_token': 'token', 'il2cpp_class_get_static_field_data': 'static_fields'}
-    seen, drift = [], None
+    seen, drifts = [], set()
     by_name = {v: k for k, v in img.exports.items()}
     md = img.cs()
     for export, field in probes.items():
@@ -345,10 +372,13 @@ def class_layout(header_path, img):
             continue
         real = int(m.group(1) or m.group(2), 16)
         seen.append(f'{field}@0x{real:x}')
-        if field != 'static_fields' and real != offs[field]:
-            drift = real - offs[field]
+        if field != 'static_fields':
+            drifts.add(real - offs[field])
     note = 'from il2cpp.h, '
-    if drift:
+    drift = drifts.pop() if len(drifts) == 1 else None
+    if len(drifts) > 0:
+        note += 'NOT reliable: exported accessors disagree with it in different ways (' + ', '.join(seen) + ')'
+    elif drift:
         start = offs.get('instance_size', 0)
         for k in list(offs):
             if k != 'vtable' and offs[k] > start:
@@ -361,6 +391,107 @@ def class_layout(header_path, img):
     else:
         note += 'NOT verified against the binary (no simple exported accessors)'
     return {k: v for k, v in offs.items() if k in CLASS_FIELDS}, note
+
+
+# ---------------------------------------------------------------- registers
+X64_ALIAS = {}
+for _r in 'abcd':
+    for _n in (f'e{_r}x', f'{_r}x', f'{_r}l', f'{_r}h'):
+        X64_ALIAS[_n] = f'r{_r}x'
+for _r in ('si', 'di', 'bp', 'sp'):
+    for _n in ('e' + _r, _r, _r + 'l'):
+        X64_ALIAS[_n] = 'r' + _r
+VOLATILE = {'arm64': {f'x{i}' for i in range(19)},
+            'pe': {'rax', 'rcx', 'rdx', 'r8', 'r9', 'r10', 'r11'},
+            'elf': {'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11'}}
+ARM64_NO_WRITE = ('cmp', 'cmn', 'tst', 'fcmp', 'fcmpe', 'ccmp', 'ccmn', 'b', 'bl', 'br', 'blr', 'ret',
+                  'cbz', 'cbnz', 'tbz', 'tbnz', 'prfm', 'nop', 'dmb', 'dsb', 'isb', 'brk', 'hint', 'msr')
+X64_NO_WRITE = ('cmp', 'test', 'push', 'jmp', 'call', 'ret', 'nop', 'int3', 'ud2', 'bt', 'comiss', 'comisd',
+                'ucomiss', 'ucomisd', 'vcomiss', 'vcomisd', 'vucomiss', 'vucomisd', 'ptest', 'vptest', 'leave')
+X64_IMPLICIT = {'cdqe': ['rax'], 'cwde': ['rax'], 'cdq': ['rdx'], 'cqo': ['rdx'], 'cmpxchg': ['rax'], 'leave': ['rbp']}
+
+
+def canon(reg, arch):
+    """One name per general register: w8/x8 -> x8, eax/ax/al -> rax, r8d -> r8."""
+    reg = reg.strip()
+    if arch == 'arm64':
+        m = re.match(r'^[xw](\d+)$', reg)
+        return 'x' + m.group(1) if m else reg
+    m = re.match(r'^(r\d+)[dwb]?$', reg)
+    return m.group(1) if m else X64_ALIAS.get(reg, reg)
+
+
+def operands(ops):
+    """Split operands at top-level commas (not inside [...] or {...})."""
+    out, depth, cur = [], 0, ''
+    for c in ops:
+        if c in '[{':
+            depth += 1
+        elif c in ']}':
+            depth -= 1
+        if c == ',' and depth == 0:
+            out.append(cur.strip())
+            cur = ''
+        else:
+            cur += c
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def written(ins, arch):
+    """General registers an instruction writes (canonical names). Calls are handled separately."""
+    m, ops = ins.mnemonic, operands(ins.op_str)
+    out = []
+    if arch == 'arm64':
+        if m in ARM64_NO_WRITE or m.startswith('b.'):
+            return []
+        if m.startswith('st'):
+            if re.match(r'st(l?x|l?ax)', m):            # store-exclusive writes its status register
+                out.append(ops[0])
+        elif m in ('ldp', 'ldpsw', 'ldnp', 'ldxp', 'ldaxp', 'casp', 'caspa', 'caspal', 'caspl') and len(ops) > 1:
+            out += ops[:2]
+        elif ops:
+            out.append(ops[0])
+        mem = next((o for o in ops if o.startswith('[')), None)
+        if mem and (ins.op_str.endswith('!') or re.search(r'\], #', ins.op_str)):   # pre/post-index updates the base
+            out.append(mem[1:].split(',')[0].split(']')[0])
+    else:
+        if m in X64_IMPLICIT:
+            out += X64_IMPLICIT[m]
+        if m in ('imul', 'mul', 'div', 'idiv') and len(ops) == 1:
+            out += ['rax', 'rdx']
+        elif m == 'xchg':
+            out += ops
+        elif m == 'pop':
+            out += ops[:1]
+        elif m not in X64_NO_WRITE and not m.startswith('j') and ops and 'ptr' not in ops[0]:
+            out.append(ops[0])
+        if m.startswith('rep'):                         # string instructions
+            out += ['rdi', 'rsi', 'rcx']
+    return [canon(r, arch) for r in out]
+
+
+def intersect(states):
+    """Facts that hold on every incoming path."""
+    first, rest = states[0], states[1:]
+    return tuple({k: v for k, v in d.items() if all(s[i].get(k, object()) == v for s in rest)}
+                 for i, d in enumerate(first))
+
+
+def branch_target(ins):
+    """In-image target of a direct jump or branch (not a call), else None."""
+    m = ins.mnemonic
+    if not (m in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz', 'jmp') or m.startswith('b.') or (m.startswith('j') and m != 'jmp')):
+        return None
+    t = ins.op_str.split(',')[-1].strip().lstrip('#')
+    return int(t, 16) if t.startswith('0x') else None
+
+
+def ends_block(ins):
+    """No fall-through to the next instruction."""
+    m = ins.mnemonic
+    return m in ('b', 'br', 'ret', 'jmp', 'int3', 'ud2', 'brk', 'retaa', 'retab') or m.startswith('ret')
 
 
 # ---------------------------------------------------------------- disassembly and annotation
@@ -393,14 +524,19 @@ class Annotator:
         return None
 
     def callee(self, t):
-        if t in self.helpers:
-            self.helpers[t] += 1
-        if t in self.cache:
-            return self.cache[t]
+        if t not in self.cache:
+            self.cache[t] = self.name_callee(t)
+        r = self.cache[t]
+        if self.meta.name(t):
+            self.callees[t] = r
+        elif r.startswith('sub_') and '->' not in r:
+            self.helpers[t] = self.helpers.get(t, 0) + 1
+        return r
+
+    def name_callee(self, t):
         img, meta = self.img, self.meta
         name = meta.name(t)
         if name:
-            self.callees[t] = name
             r = name
         elif t in img.plt:
             r = f'import {img.plt[t]}'
@@ -415,9 +551,6 @@ class Annotator:
                     r += ' -> ' + img.exports[int(u, 16)]
                 elif rip_target(ins[0]) in img.imports:
                     r += ' -> import ' + img.imports[rip_target(ins[0])]
-            if '->' not in r:
-                self.helpers[t] = 1
-        self.cache[t] = r
         return r
 
     def constant(self, a, kind):
@@ -439,10 +572,9 @@ class Annotator:
         return f'vtable slot {n}' + (' MethodInfo' if part == 8 else '')
 
     def run(self, start, end):
-        img = self.img
+        img, arch = self.img, self.img.arch
         code = img.read(start, end - start)
         tables = self.find_tables(start, end, code)
-        out, pc = [], start
         skip = sorted((t['addr'], t['addr'] + t['size']) for t in tables.values() if start <= t['addr'] < end)
         segments, s = [], start
         for a, b in skip:
@@ -452,78 +584,133 @@ class Annotator:
             s = max(s, b)
         if s < end:
             segments.append((s, end))
-        page, klass, imm = {}, {}, {}
-        for seg in segments:
-            if seg[0] == 'table':
-                out.append((seg[1], f'{seg[1]:8x}  .data   {seg[2] - seg[1]} bytes of switch table', None, None, '.data'))
-                continue
-            for ins in self.md.disasm(img.read(seg[0], seg[1] - seg[0]), seg[0]):
-                self.mem = None
-                note = self.note(ins, start, end, page, klass, imm, tables)
-                out.append((ins.address, f'{ins.address:8x}  {ins.mnemonic:7} {ins.op_str}', note, self.mem, ins.mnemonic))
+        # where paths join: register facts survive a join only if every incoming path agrees
+        insns = [list(self.md.disasm(img.read(g[0], g[1] - g[0]), g[0])) if g[0] != 'table' else None for g in segments]
+        joins, loops = set(), set()
+        for seg in insns:
+            for ins in seg or []:
+                t = branch_target(ins)
+                targets = [t] if t is not None else []
+                targets += [c for _, c in tables.get(ins.address, {}).get('cases', [])]
+                for t in targets:
+                    if start <= t < end:
+                        joins.add(t)
+                        if t <= ins.address:
+                            loops.add(t)
+        volatile = VOLATILE['arm64' if arch == 'arm64' else img.format]
+        # loops: start from what holds on entry, then keep only what also holds on every back edge
+        base = dict(self.helpers), dict(self.callees)
+        back = {}
+        for _ in range(8):
+            self.helpers, self.callees = dict(base[0]), dict(base[1])
+            out, back_out = self.walk(segments, insns, joins, loops, back, tables, start, end, volatile)
+            if back_out == back:
+                break
+            back = back_out
+        else:
+            self.helpers, self.callees = dict(base[0]), dict(base[1])
+            out, _ = self.walk(segments, insns, joins, loops, None, tables, start, end, volatile)
         return self.fold_init(out)
 
-    def note(self, ins, start, end, page, klass, imm, tables):
+    def walk(self, segments, insns, joins, loops, back, tables, start, end, volatile):
+        """One pass in address order. back: facts arriving over back edges (None: assume nothing at loop heads)."""
+        out, pending, back_out, falls = [], {}, {}, True
+        state = ({}, {}, {})                      # page/address, klass pointer, integer constant per register
+        for seg, ins_list in zip(segments, insns):
+            if seg[0] == 'table':
+                out.append((seg[1], f'{seg[1]:8x}  .data   {seg[2] - seg[1]} bytes of switch table', None, None, '.data'))
+                falls = False
+                continue
+            for ins in ins_list:
+                a = ins.address
+                if a in joins or not falls:
+                    preds = pending.pop(a, []) + ([state] if falls else [])
+                    if a in loops:
+                        preds = preds + back.get(a, []) if back is not None and preds else []
+                    state = intersect(preds) if preds else ({}, {}, {})
+                self.mem = None
+                note = self.note(ins, start, end, state, tables)
+                out.append((a, f'{a:8x}  {ins.mnemonic:7} {ins.op_str}', note, self.mem, ins.mnemonic))
+                if ins.mnemonic in ('bl', 'blr', 'call'):
+                    for d in state:
+                        for r in [r for r in d if r in volatile]:
+                            del d[r]
+                t = branch_target(ins)
+                for t in ([t] if t is not None else []) + [c for _, c in tables.get(a, {}).get('cases', [])]:
+                    if a < t < end:
+                        pending.setdefault(t, []).append(tuple(dict(d) for d in state))
+                    elif start <= t <= a:
+                        back_out.setdefault(t, []).append(tuple(dict(d) for d in state))
+                falls = not ends_block(ins) or self.veneer(ins) is not None
+        return out, back_out
+
+    def veneer(self, ins):
+        """The linker's Cortex-A53 erratum 843419 fix moves one instruction out of line:
+        'b X' where X holds that instruction followed by a branch back. Returns the moved instruction."""
+        if self.img.arch != 'arm64' or ins.mnemonic != 'b' or not ins.op_str.startswith('#0x'):
+            return None
+        t = int(ins.op_str[1:], 16)
+        pair = list(self.md.disasm(self.img.read(t, 8), t))
+        if len(pair) == 2 and pair[1].mnemonic == 'b' and pair[1].op_str == f'#0x{ins.address + 4:x}':
+            return pair[0]
+        return None
+
+    def note(self, ins, start, end, state, tables):
+        """Annotation for one instruction; updates the register facts in state."""
+        moved = self.veneer(ins)
+        if moved is not None:
+            inner = self.note(moved, start, end, state, {})
+            return f'runs out-of-line copy of: {moved.mnemonic} {moved.op_str}' + (f'; {inner}' if inner else '')
+        page, klass, imm = state
+        arch = self.img.arch
         m, ops = ins.mnemonic, ins.op_str
-        notes = []
+        ops_list = operands(ops)
+        notes, facts = [], {}
         if ins.address in tables:
             t = tables[ins.address]
             notes.append('switch: ' + ', '.join(f'{k}->{v:x}' for k, v in t['cases']))
-        if self.img.arch == 'arm64':
-            dst = ops.split(',')[0].strip()
-            mm = re.match(r'([xwsdqbh]\d+|[xw]zr), \[(x\d+|sp)(?:, #(-?0x[0-9a-f]+))?\]$', ops)
+        if arch == 'arm64':
+            dst = canon(ops_list[0], arch) if ops_list else ''
+            mem = re.match(r'\[(x\d+|sp)(?:, #(-?0x[0-9a-f]+|-?\d+))?\]$', ops_list[-1]) if ops_list else None
+            base = mem and canon(mem.group(1), arch)
+            off = int(mem.group(2) or '0', 0) if mem else 0
             if m == 'adrp':
-                page[dst] = int(ops.split('#')[1], 16)
-                klass.pop(dst, None)
-                return None
-            if m == 'add':
-                a = re.match(r'(x\d+), (x\d+), #0x([0-9a-f]+)$', ops)
-                if a and a.group(2) in page:
-                    addr = page[a.group(2)] + int(a.group(3), 16)
-                    page[dst] = addr
-                    self.mem = addr
-                    d = self.describe(addr)
-                    return d or f'&0x{addr:x}'
-            if mm and mm.group(2) in page and (m.startswith('ld') or m.startswith('st')):
-                addr = page[mm.group(2)] + int(mm.group(3) or '0', 16)
+                facts['page'] = (dst, int(ops.split('#')[1], 16))
+            elif m == 'add' and len(ops_list) == 3 and canon(ops_list[1], arch) in page \
+                    and re.match(r'#0x[0-9a-f]+$', ops_list[2]):
+                addr = page[canon(ops_list[1], arch)] + int(ops_list[2][1:], 16)
+                facts['page'] = (dst, addr)
                 self.mem = addr
-                kind = dst[0] if dst[0] in 'sdq' and m == 'ldr' else None
-                d = self.constant(addr, kind) if kind else self.describe(addr)
-                notes.append(d or f'&0x{addr:x}')
-            if mm and (m == 'ldr' and mm.group(3) is None and dst.startswith('x')):
-                klass[dst] = mm.group(2)                 # x = *(y): klass pointer if y is an object
-            elif m in ('ldr', 'ldp') and re.search(r'\[(x\d+), #(0x[0-9a-f]+)\]', ops):
-                b = re.search(r'\[(x\d+), #(0x[0-9a-f]+)\]', ops)
-                if b.group(1) in klass:
-                    v = self.vslot(int(b.group(2), 16))
-                    if v:
-                        notes.append(v + (' (+MethodInfo)' if m == 'ldp' else ''))
-            if m in ('mov', 'movz') and re.match(r'([wx]\d+), #(0x[0-9a-f]+)$', ops):
-                imm[dst] = int(ops.split('#')[1], 16)
+                notes.append(self.describe(addr) or f'&0x{addr:x}')
+            elif mem and base in page and (m.startswith('ld') or m.startswith('st')):
+                addr = page[base] + off
+                self.mem = addr
+                kind = ops_list[0][0] if m == 'ldr' and ops_list[0][0] in 'sdq' else None
+                notes.append((self.constant(addr, kind) if kind else self.describe(addr)) or f'&0x{addr:x}')
+            elif mem and base in klass and m in ('ldr', 'ldp') and off:
+                v = self.vslot(off)
+                if v:
+                    notes.append(v + (' (+MethodInfo)' if m == 'ldp' else ''))
+            if m == 'ldr' and mem and mem.group(2) is None and ops_list[0].startswith('x') \
+                    and base != 'sp' and base not in page:
+                facts['klass'] = (dst, base)          # x = *(y): the klass pointer if y is an object
+            if m in ('mov', 'movz') and re.match(r'#(0x[0-9a-f]+|\d+)$', ops_list[-1]) and len(ops_list) == 2:
+                facts['imm'] = (dst, int(ops_list[1][1:], 0))
             elif m == 'movk' and dst in imm:
-                k = re.match(r'[wx]\d+, #(0x[0-9a-f]+)(?:, lsl #(\d+))?', ops)
+                k = re.match(r'#(0x[0-9a-f]+|\d+)(?:, lsl #(\d+))?', ', '.join(ops_list[1:]))
                 if k:
                     sh = int(k.group(2) or 0)
-                    imm[dst] = imm[dst] & ~(0xffff << sh) | int(k.group(1), 16) << sh
-            elif m == 'fmov' and re.match(r'([sd]\d+), ([wx]\d+)$', ops):
-                src = ops.split(', ')[1]
-                if src in imm:
-                    v = imm[src]
-                    notes.append(f'float {struct.unpack("<f", struct.pack("<I", v & 0xffffffff))[0]!r}' if src[0] == 'w'
-                                 else f'double {struct.unpack("<d", struct.pack("<Q", v))[0]!r}')
+                    facts['imm'] = (dst, imm[dst] & ~(0xffff << sh) | int(k.group(1), 0) << sh)
+            elif m == 'fmov' and len(ops_list) == 2 and re.match(r'[sd]\d+$', ops_list[0]) \
+                    and canon(ops_list[1], arch) in imm:
+                v = imm[canon(ops_list[1], arch)]
+                notes.append(f'float {struct.unpack("<f", struct.pack("<I", v & 0xffffffff))[0]!r}'
+                             if ops_list[0][0] == 's' else
+                             f'double {struct.unpack("<d", struct.pack("<Q", v & (1 << 64) - 1))[0]!r}')
             if m in ('bl', 'b') and ops.startswith('#0x'):
                 t = int(ops[1:], 16)
                 if not start <= t < end:
                     notes.append(self.callee(t))
-            # a register written by anything else loses what we knew about it
-            if dst and m not in ('adrp', 'add', 'cmp', 'cmn', 'tst', 'b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz', 'br', 'blr', 'ret') \
-                    and not m.startswith('st') and not m.startswith('b.'):
-                page.pop(dst, None)
-                if not (m == 'ldr' and dst in klass and klass[dst] != dst):
-                    if not (mm and m == 'ldr' and mm.group(3) is None):
-                        klass.pop(dst, None)
-                if m not in ('mov', 'movz', 'movk'):
-                    imm.pop(dst, None)
         else:
             a = rip_target(ins)
             self.mem = a
@@ -535,119 +722,134 @@ class Annotator:
                     notes.append('image base')
                 else:
                     notes.append(self.describe(a) or '')
-            dst = ops.split(',')[0].strip()
-            k = re.match(r'(r\w+), qword ptr \[(r\w+)\]$', ops)
-            if m == 'mov' and k:
-                klass[k.group(1)] = k.group(2)
-            else:
-                v = re.search(r'qword ptr \[(r\w+) \+ (0x[0-9a-f]+)\]', ops)
-                if v and v.group(1) in klass and m in ('mov', 'call', 'jmp'):
-                    s = self.vslot(int(v.group(2), 16))
-                    if s:
-                        notes.append(s)
-                if m not in ('cmp', 'test', 'call', 'jmp', 'push') and not m.startswith('j'):
-                    klass.pop(dst, None)
-                    if dst.startswith('e'):
-                        klass.pop('r' + dst[1:], None)
-            i = re.match(r'(e\w+|r\w+), (0x[0-9a-f]+)$', ops)
-            if m == 'mov' and i:
-                imm[dst] = int(i.group(2), 16)
-            elif m in ('movd', 'vmovd') and re.match(r'xmm\d+, (e\w+)$', ops) and ops.split(', ')[1] in imm:
-                v = imm[ops.split(', ')[1]]
-                notes.append(f'float {struct.unpack("<f", struct.pack("<I", v & 0xffffffff))[0]!r}')
-            elif m == 'movq' and re.match(r'xmm\d+, (r\w+)$', ops) and ops.split(', ')[1] in imm:
-                notes.append(f'double {struct.unpack("<d", struct.pack("<Q", imm[ops.split(", ")[1]]))[0]!r}')
-            elif dst in imm and m not in ('cmp', 'test'):
-                imm.pop(dst, None)
+            dst = canon(ops_list[0], arch) if ops_list else ''
+            k = re.match(r'(\w+), qword ptr \[(\w+)\]$', ops)
+            if m == 'mov' and k and canon(k.group(2), arch) not in ('rsp', 'rip'):
+                facts['klass'] = (dst, canon(k.group(2), arch))
+            v = re.search(r'qword ptr \[(\w+) \+ (0x[0-9a-f]+)\]', ops)
+            if v and canon(v.group(1), arch) in klass and m in ('mov', 'call', 'jmp'):
+                s = self.vslot(int(v.group(2), 16))
+                if s:
+                    notes.append(s)
+            i = re.match(r'(\w+), (0x[0-9a-f]+|\d+)$', ops)
+            if m in ('mov', 'movabs') and i:
+                facts['imm'] = (dst, int(i.group(2), 0))
+            elif m in ('movd', 'vmovd', 'movq', 'vmovq') and len(ops_list) == 2 and ops_list[0].startswith('xmm') \
+                    and canon(ops_list[1], arch) in imm:
+                val = imm[canon(ops_list[1], arch)]
+                notes.append(f'float {struct.unpack("<f", struct.pack("<I", val & 0xffffffff))[0]!r}'
+                             if m.endswith('d') else
+                             f'double {struct.unpack("<d", struct.pack("<Q", val & (1 << 64) - 1))[0]!r}')
             if m in ('call', 'jmp') and ops.startswith('0x'):
                 t = int(ops, 16)
                 if not start <= t < end:
                     notes.append(self.callee(t))
+        # every written register loses what was known, then the new facts are recorded
+        for r in written(ins, arch):
+            for d in state:
+                d.pop(r, None)
+        for kind, (r, val) in facts.items():
+            {'page': page, 'klass': klass, 'imm': imm}[kind][r] = val
         notes = [n for n in notes if n]
         return '; '.join(notes) if notes else None
 
     def find_tables(self, start, end, code):
         """Switch jump tables: {address of the indirect branch: {addr, size, cases}}."""
         tables = {}
+        arch = self.img.arch
         ins = list(self.md.disasm(code, start))
-        if self.img.arch == 'x64':
+        if arch == 'x64':
             base_regs = set()
             for k, i in enumerate(ins):
-                if i.mnemonic == 'lea' and rip_target(i) == 0:
-                    base_regs.add(i.op_str.split(',')[0])
                 m = re.match(r'(\w+), dword ptr \[(\w+) \+ (\w+)\*4 \+ 0x([0-9a-f]+)\]', i.op_str)
-                if i.mnemonic == 'mov' and m and m.group(2) in base_regs:
+                if i.mnemonic == 'mov' and m and canon(m.group(2), arch) in base_regs:
                     table = int(m.group(4), 16)
                     jmp = next((j for j in ins[k + 1:k + 4] if j.mnemonic == 'jmp'), None)
-                    if not jmp:
-                        continue
-                    bmap = None
-                    for j in ins[max(0, k - 4):k]:
-                        b = re.match(r'\w+, byte ptr \[(\w+) \+ (\w+) \+ 0x([0-9a-f]+)\]', j.op_str)
-                        if j.mnemonic == 'movzx' and b and b.group(1) in base_regs:
-                            bmap = int(b.group(3), 16)
-                    limit = None
-                    for j in reversed(ins[max(0, k - 12):k]):
-                        c = re.match(r'\w+, (0x[0-9a-f]+|\d+)$', j.op_str)
-                        if j.mnemonic == 'cmp' and c:
-                            limit = int(c.group(1), 0) + 1
-                            break
-                    if bmap is not None and limit:
-                        idx = list(self.img.read(bmap, limit))
-                        n = max(idx) + 1
-                    else:
-                        n = limit or 0
-                        while n < 1024 and start <= struct.unpack('<I', self.img.read(table + 4 * n, 4))[0] < end:
-                            n += 1
-                    targets = [struct.unpack('<I', self.img.read(table + 4 * q, 4))[0] for q in range(n)]
-                    cases = [(q, targets[x]) for q, x in enumerate(idx)] if bmap is not None and limit else list(enumerate(targets))
-                    tables[jmp.address] = {'addr': table, 'size': 4 * n, 'cases': cases}
-                    if bmap is not None and limit:
-                        tables[-bmap] = {'addr': bmap, 'size': limit, 'cases': []}
+                    if jmp:
+                        bmap = None
+                        for j in ins[max(0, k - 4):k]:
+                            b = re.match(r'\w+, byte ptr \[(\w+) \+ (\w+) \+ 0x([0-9a-f]+)\]', j.op_str)
+                            if j.mnemonic == 'movzx' and b and canon(b.group(1), arch) in base_regs:
+                                bmap = int(b.group(3), 16)
+                        limit = None
+                        for j in reversed(ins[max(0, k - 12):k]):
+                            c = re.match(r'\w+, (0x[0-9a-f]+|\d+)$', j.op_str)
+                            if j.mnemonic == 'cmp' and c:
+                                limit = int(c.group(1), 0) + 1
+                                break
+                        if bmap is not None and limit:
+                            idx = list(self.img.read(bmap, limit))
+                            n = max(idx) + 1
+                        elif limit:
+                            n = limit
+                        else:
+                            n = 0
+                            while n < 1024 and start <= struct.unpack('<I', self.img.read(table + 4 * n, 4))[0] < end:
+                                n += 1
+                        targets = [struct.unpack('<I', self.img.read(table + 4 * q, 4))[0] for q in range(n)]
+                        cases = [(q, targets[x]) for q, x in enumerate(idx)] if bmap is not None and limit \
+                            else list(enumerate(targets))
+                        tables[jmp.address] = {'addr': table, 'size': 4 * n, 'cases': cases}
+                        if bmap is not None and limit:
+                            tables[-bmap] = {'addr': bmap, 'size': limit, 'cases': []}
+                for r in written(i, arch):
+                    base_regs.discard(r)
+                if i.mnemonic == 'lea' and rip_target(i) == 0:
+                    base_regs.add(canon(i.op_str.split(',')[0], arch))
         else:
-            page, label = {}, {}
-            loads = {}
+            page, label, loads = {}, {}, {}
+            before = []                             # register facts as they were before each instruction
             for k, i in enumerate(ins):
+                before.append((dict(page), dict(label), dict(loads)))
                 ops = i.op_str
-                dst = ops.split(',')[0]
+                parts = operands(ops)
+                dst = canon(parts[0], arch) if parts else ''
+                new = {}
                 if i.mnemonic == 'adrp':
-                    page[dst] = int(ops.split('#')[1], 16)
-                elif i.mnemonic == 'add' and re.match(r'(x\d+), (x\d+), #0x([0-9a-f]+)$', ops) and ops.split(', ')[1] in page:
-                    page[dst] = page[ops.split(', ')[1]] + int(ops.split('#')[1], 16)
+                    new = {'page': int(ops.split('#')[1], 16)}
+                elif i.mnemonic == 'add' and len(parts) == 3 and canon(parts[1], arch) in page \
+                        and re.match(r'#0x[0-9a-f]+$', parts[2]):
+                    new = {'page': page[canon(parts[1], arch)] + int(parts[2][1:], 16)}
                 elif i.mnemonic == 'adr':
-                    label[dst] = int(ops.split('#')[1], 16)
+                    new = {'label': int(ops.split('#')[1], 16)}
                 elif i.mnemonic in ('ldrb', 'ldrh', 'ldrsw', 'ldr') and re.match(r'([wx]\d+), \[(x\d+), (x\d+)', ops):
                     m = re.match(r'([wx]\d+), \[(x\d+), (x\d+)', ops)
                     if m.group(2) in page:
                         size = {'ldrb': 1, 'ldrh': 2}.get(i.mnemonic, 4)
-                        loads['x' + m.group(1)[1:]] = (page[m.group(2)], size, i.mnemonic == 'ldrsw')
+                        new = {'load': (page[m.group(2)], size, i.mnemonic == 'ldrsw')}
                 elif i.mnemonic == 'br':
                     reg = ops
-                    add = next((j for j in reversed(ins[max(0, k - 3):k]) if j.mnemonic == 'add' and j.op_str.startswith(reg)), None)
-                    if not add:
-                        continue
-                    parts = [p.strip() for p in add.op_str.split(',')]
-                    src = [p for p in parts[1:3]]
-                    entry = next(('x' + p[1:] for p in src if ('x' + p[1:]) in loads), None)
-                    basereg = next((p for p in src if p in label or p in page), None)
-                    if not entry or not basereg:
-                        continue
-                    table, size, signed = loads[entry]
-                    base = label.get(basereg, page.get(basereg))
-                    shift = 2 if 'lsl #2' in add.op_str or size < 4 else 0
+                    j = next((j for j in range(k - 1, max(-1, k - 4), -1)
+                              if ins[j].mnemonic == 'add' and ins[j].op_str.startswith(reg)), None)
+                    add = ins[j] if j is not None else None
+                    src = [canon(p, arch) for p in operands(add.op_str)[1:3]] if add else []
+                    pg, lb, ld = before[j] if add else ({}, {}, {})
+                    entry = next((p for p in src if p in ld), None)
+                    basereg = next((p for p in src if p in lb or p in pg), None)
                     limit = None
                     for j in reversed(ins[max(0, k - 12):k]):
                         c = re.match(r'[wx]\d+, #(0x[0-9a-f]+|\d+)$', j.op_str)
                         if j.mnemonic == 'cmp' and c:
                             limit = int(c.group(1), 0) + 1
                             break
-                    if not limit or limit > 1024:
-                        continue
-                    fmt = {1: 'B', 2: 'H', 4: 'i' if signed else 'I'}[size]
-                    raw = self.img.read(table, size * limit)
-                    vals = struct.unpack('<' + fmt * limit, raw)
-                    tables[i.address] = {'addr': table, 'size': size * limit,
-                                         'cases': [(q, base + (v << shift)) for q, v in enumerate(vals)]}
+                    if entry and basereg and limit and limit <= 1024:
+                        table, size, signed = ld[entry]
+                        tbase = lb.get(basereg, pg.get(basereg))
+                        shift = 2 if 'lsl #2' in add.op_str or size < 4 else 0
+                        fmt = {1: 'B', 2: 'H', 4: 'i' if signed else 'I'}[size]
+                        vals = struct.unpack('<' + fmt * limit, self.img.read(table, size * limit))
+                        tables[i.address] = {'addr': table, 'size': size * limit,
+                                             'cases': [(q, tbase + (v << shift)) for q, v in enumerate(vals)]}
+                for r in written(i, arch):
+                    page.pop(r, None)
+                    label.pop(r, None)
+                    loads.pop(r, None)
+                if 'page' in new:
+                    page[dst] = new['page']
+                elif 'label' in new:
+                    label[dst] = new['label']
+                elif 'load' in new:
+                    loads[dst] = new['load']
         return tables
 
     def fold_init(self, out):
@@ -729,11 +931,11 @@ def chain_strings(img, md, t, depth=6, budget=24):
 # ---------------------------------------------------------------- driver
 def bounds(img, meta, start, cap):
     if img.pdata:
-        i = bisect.bisect_right(img.pdata, (start, 1 << 62)) - 1
+        i = bisect.bisect_right(img.pdata, (start, 1 << 62, 0)) - 1
         if i >= 0 and img.pdata[i][0] <= start < img.pdata[i][1]:
             end = img.pdata[i][1]
-            # chained unwind entries continue the same function body
-            while i + 1 < len(img.pdata) and img.pdata[i + 1][0] == end and end not in meta.methods:
+            # an adjacent entry with chained unwind info continues the same function body
+            while i + 1 < len(img.pdata) and img.pdata[i + 1][0] == end and img.chained(img.pdata[i + 1]):
                 i += 1
                 end = img.pdata[i][1]
             return end, '.pdata'
@@ -755,15 +957,18 @@ def main():
     if len(args) != 3:
         sys.exit(__doc__)
     img, meta, sel = Image(args[0]), Meta(args[1]), args[2]
+    chosen = None
     if sel.lower().startswith('0x'):
         start = int(sel, 16)
     else:
         exact = [a for a, ms in meta.methods.items() if any(m['Name'] == sel for m in ms)]
         hits = exact or [a for a, ms in meta.methods.items() if any(sel in m['Name'] for m in ms)]
         if len(hits) != 1:
-            names = sorted(meta.methods[a][0]['Name'] for a in hits)
+            names = sorted(next(m['Name'] for m in meta.methods[a] if sel in m['Name']) for a in hits)
             sys.exit(f'{len(hits)} methods match {sel!r}' + (':\n  ' + '\n  '.join(names[:40]) if names else ''))
         start = hits[0]
+        chosen = next((m for m in meta.methods[start] if m['Name'] == sel), None) or \
+            next(m for m in meta.methods[start] if sel in m['Name'])
     dump = Dump(opt['--dump']) if '--dump' in opt else None
     layout, layout_note = class_layout(opt['--header'], img) if '--header' in opt else (None, None)
     end, how = bounds(img, meta, start, int(opt.get('--max', '0x8000'), 16))
@@ -771,17 +976,23 @@ def main():
     lines = ann.run(start, end)
 
     ms = meta.methods.get(start, [])
+    if chosen:
+        ms = [chosen] + [m for m in ms if m is not chosen]
     print(f'// {img.arch}, rva 0x{start:x}-0x{end:x} ({how})')
     for m in ms[:3]:
         print(f'// {m["Name"]}\n//   {m["Signature"]}')
     if len(ms) > 3:
         print(f'// ... and {len(ms) - 3} more methods share this body (identical code folding)')
     if dump and ms:
-        for header, attrs, text in dump.decl.get(start, [])[:1]:
+        d = dump.declaration(start, ms[0]['Name'])
+        if d:
+            header, attrs, text = d
             print(f'// C#: {header}')
             for a in attrs:
                 print(f'//       {a}')
             print(f'//       {text}')
+        else:
+            print(f'// C#: declaration of {ms[0]["Name"]} not identified among {len(dump.decl.get(start, []))} in dump.cs')
         t = dump.type_of(ms[0]['Name'])
         if t:
             print('// fields: ' + ('; '.join(t[1]) if t[1] else '(none)'))
@@ -803,10 +1014,10 @@ def main():
     if dump and ann.callees:
         print('// managed callees (dump.cs):')
         for t, name in ann.callees.items():
-            decls = dump.decl.get(t, [])
+            d = dump.declaration(t, meta.methods[t][0]['Name'])
             print(f'//   {name}')
-            if decls:
-                print(f'//     {decls[0][2]}')
+            if d:
+                print(f'//     {d[2]}')
             else:
                 print(f'//     {meta.methods[t][0]["Signature"]}')
 

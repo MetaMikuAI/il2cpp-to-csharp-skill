@@ -35,7 +35,7 @@ The creating method sets `<>1__state` to 0 (`IEnumerator`) or -2 plus the thread
 | Re-entering the same condition after resuming | a loop around the `yield` (`while (...) { ...; yield return null; }`) |
 | `<>m__Finally1` methods and negative states below -2 | `try { ... } finally { ... }` that contains a `yield`; `Dispose()` runs the finally |
 
-The state branches are continuation points, not a `switch` in the source. Static cached instructions (`UnityCoroutineExtension.HalfSecondDelay`, `new WaitForSeconds(x)`, another coroutine's return value) are the yielded values; preserve them as written.
+The state branches are continuation points, not a `switch` in the source. Yielded values (`new WaitForSeconds(x)`, a `WaitForSeconds` cached in a static field, another coroutine's return value) are preserved as written.
 
 ## Async methods (Task, ValueTask, UniTask, UniTaskVoid)
 

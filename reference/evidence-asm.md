@@ -20,11 +20,11 @@ python scripts/il2cpp_asm.py GameAssembly.dll script.json 'Ns.Type$$Method' \
 Header lines:
 
 - `rva A-B (.pdata)`: exact bounds from the PE unwind table. `(up to the next known method)`: ELF has no such table, so the range ends at the next address Il2CppDumper knows. A note says when the range was capped.
-- Every `script.json` name sharing this body. More than one means identical code folding (see [calls.md](calls.md)); restore the member that was asked for, using its own declaration.
+- Every `script.json` name sharing this body, the requested one first. More than one means identical code folding (see [calls.md](calls.md)); restore the member that was asked for, using its own declaration.
 - `C#:` the dump.cs declaration with attributes and its vtable slot; `fields:` the declaring type's fields with offsets.
 - `Il2CppClass:` offsets for this build, and whether they were checked against exported accessors in the binary. Unchecked offsets come from `il2cpp.h`, which can be wrong for newer Unity versions after `instance_size`; confirm a late offset from how the code uses it.
 
-Annotations after `;`:
+Annotations after `;` (those that depend on a register's earlier value are only given when every path to the instruction agrees on it):
 
 | Annotation | Meaning |
 |---|---|
@@ -36,6 +36,7 @@ Annotations after `;`:
 | `sub_XXXX` | Unnamed native function, usually runtime machinery; see the summary at the end and [runtime.md](runtime.md) |
 | `float 0.75`, `double ...`, `float4 (...)` | Constant loaded from memory or built in a register |
 | `vtable slot N` | Load or call through a klass pointer at the vtable offset for slot N; match `Slot: N` in dump.cs of the receiver's static type |
+| `runs out-of-line copy of: ...` | AArch64 linkers move a load that follows `adrp` out of line (Cortex-A53 erratum fix): the `b` executes that instruction and comes back. Read it as if it stood there |
 | `switch: 0->addr, 1->addr` | Decoded jump table; `.data N bytes of switch table` marks the table bytes |
 | `[... lazy metadata init ...]` | The method's metadata-initialization prologue, folded; it lists every type, method and string the method uses |
 | `&0x...` | A global address the dump does not name (flags, runtime globals) |

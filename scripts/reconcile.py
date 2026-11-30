@@ -13,29 +13,49 @@ Reports, for the C# author to fix or explain:
   - managed methods the native code calls but the C# never mentions
   - string literals the native code loads but the C# lacks, and C# literals with no native source
   - types whose TypeInfo is used (allocation, cast, static access) but which the C# never names
-Lowering that C# writes implicitly (foreach, await, lock, using, delegates, ...) is accepted.
+A call that C# writes as a construct (foreach, await, lock, using, events, operators, string
+concatenation, ...) is accepted only when that construct appears in the C#.
 A clean report is necessary, not sufficient: it cannot see conditions, order or arithmetic.
 """
 import json
 import re
 import sys
 
-# runtime and compiler plumbing that never appears as a call in source
-IMPLICIT = {
-    'MoveNext', 'get_Current', 'Reset', 'GetEnumerator', 'Dispose',            # foreach / iterators / using
-    'GetAwaiter', 'get_IsCompleted', 'GetResult', 'AwaitUnsafeOnCompleted', 'AwaitOnCompleted',
-    'SetResult', 'SetException', 'Start', 'Create', 'get_Task', 'SetStateMachine', 'OnCompleted',
-    'Enter', 'Exit', 'ReliableEnter',                                          # lock
-    'Invoke', '.ctor', '.cctor', 'Finalize',                                   # delegates / object creation
-    'ComputeStringHash', 'op_Equality', 'op_Inequality', 'op_Implicit', 'op_Explicit',
-    'op_Addition', 'op_Subtraction', 'op_Multiply', 'op_Division', 'op_UnaryNegation',
-    'op_LessThan', 'op_GreaterThan', 'op_LessThanOrEqual', 'op_GreaterThanOrEqual',
-    'Combine', 'Remove', 'CompareExchange',                                    # events
-    'Concat', 'Format', 'get_Chars', 'get_Length', 'GetTypeFromHandle', 'InitializeArray',
-    'get_HasValue', 'get_Value', 'GetValueOrDefault', 'Equals', 'GetHashCode', 'ToString',
-}
-IMPLICIT_TYPES = {'Object', 'String', 'Int32', 'Single', 'Boolean', 'Type', 'Action', 'Func', 'Exception',
-                  'IDisposable', 'IEnumerator', 'IEnumerable', 'IAsyncStateMachine', 'Monitor'}
+# (method names, owner type pattern or None for any, C# pattern that must appear or None)
+CONSTRUCTS = [
+    ({'GetEnumerator', 'MoveNext', 'get_Current', 'Reset', 'Dispose'}, None, r'\bforeach\b|\busing\b|\byield\b'),
+    ({'GetAwaiter', 'get_IsCompleted', 'GetResult', 'OnCompleted', 'UnsafeOnCompleted'}, None, r'\bawait\b'),
+    ({'Create', 'Start', 'SetResult', 'SetException', 'AwaitUnsafeOnCompleted', 'AwaitOnCompleted', 'get_Task',
+      'SetStateMachine'}, r'Builder$', None),
+    ({'Enter', 'Exit', 'ReliableEnter'}, r'^Monitor$', r'\block\b'),
+    ({'Combine', 'Remove'}, r'^Delegate$', r'\bevent\b|\+=|-='),
+    ({'CompareExchange'}, r'^Interlocked$', r'\bevent\b'),
+    ({'Concat'}, r'^String$', r'\+|\$@?"|@\$"'),
+    ({'Format'}, r'^String$', r'\$@?"|@\$"'),
+    ({'ToString'}, None, r'\$@?"|@\$"|"\s*\+|\+\s*"'),      # value-type operands of concatenation
+    ({'ComputeStringHash'}, None, r'\bswitch\b'),
+    ({'get_Chars'}, r'^String$', r'\['),
+    ({'op_Equality', 'op_Inequality'}, None, r'==|!=|\bis\b|\bswitch\b'),
+    ({'op_Implicit', 'op_Explicit'}, None, None),           # conversions, including `if (unityObject)`
+    ({'op_Addition'}, None, r'\+'),
+    ({'op_Subtraction', 'op_UnaryNegation'}, None, r'-'),
+    ({'op_Multiply'}, None, r'\*'),
+    ({'op_Division'}, None, r'/'),
+    ({'op_LessThan', 'op_GreaterThan', 'op_LessThanOrEqual', 'op_GreaterThanOrEqual'}, None, r'[<>]'),
+    ({'Invoke'}, None, None),                               # delegate invocation d(x)
+    ({'get_HasValue', 'get_Value', 'GetValueOrDefault', '.ctor'}, r'^Nullable$', None),
+    ({'GetTypeFromHandle'}, r'^Type$', r'\btypeof\b'),
+    ({'InitializeArray'}, r'^RuntimeHelpers$', r'\{'),
+    ({'.cctor', 'Finalize'}, None, None),
+]
+DELEGATE_TYPES = {'Action', 'Func', 'Predicate', 'Comparison', 'Converter', 'UnityAction', 'EventHandler',
+                  'AsyncCallback'}
+IMPLICIT_TYPES = {'Object', 'String', 'Int32', 'Single', 'Boolean', 'Type', 'Exception', 'IDisposable',
+                  'IEnumerator', 'IEnumerable', 'IAsyncStateMachine', 'Monitor'} | DELEGATE_TYPES
+
+TOKENS = re.compile(r'(\$@"(?:[^"]|"")*"|@\$"(?:[^"]|"")*"|@"(?:[^"]|"")*"|\$"(?:[^"\\\n]|\\.)*"'
+                    r'|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\')|//[^\n]*|/\*.*?\*/', re.S)
+PLACEHOLDER = re.compile(r'\{\d+(?:,\s*-?\d+)?(?::[^{}]*)?\}')
 
 
 def short(member):
@@ -68,17 +88,42 @@ def evidence_items(text):
     return calls, strings, types
 
 
+def unescape(text, verbatim):
+    if verbatim:
+        return text.replace('""', '"')
+    text = text.replace("\\'", "'").replace('\\0', '\\u0000').replace('\\a', '\\u0007').replace('\\v', '\\u000b')
+    try:
+        return json.loads('"' + text + '"')
+    except ValueError:
+        return text
+
+
 def csharp_literals(code):
-    out = set()
-    for m in re.finditer(r'@"((?:[^"]|"")*)"|"((?:[^"\\\n]|\\.)*)"', code):
-        if m.group(1) is not None:
-            out.add(m.group(1).replace('""', '"'))
+    """[(text, interpolated)] for every string literal; escaped braces of interpolated strings become \\x01/\\x02."""
+    out = []
+    for m in TOKENS.finditer(code):
+        tok = m.group(1)
+        if not tok or tok.startswith("'"):
+            continue
+        prefix = tok[:tok.index('"')]
+        text = unescape(tok[len(prefix) + 1:-1], '@' in prefix)
+        if '$' in prefix:
+            out.append((text.replace('{{', '\x01').replace('}}', '\x02'), True))
         else:
-            try:
-                out.add(json.loads('"' + m.group(2).replace("\\'", "'") + '"'))
-            except ValueError:
-                out.add(m.group(2))
+            out.append((text, False))
     return out
+
+
+def segments(interpolated):
+    return [s.replace('\x01', '{').replace('\x02', '}') for s in re.split(r'\{[^{}]*\}', interpolated)]
+
+
+def template_matches(native, interpolated):
+    """A native format string ("{0} of {1}") written as an interpolated string with the same text around the holes."""
+    if not PLACEHOLDER.search(native):
+        return False
+    parts = PLACEHOLDER.split(native.replace('{{', '\x01').replace('}}', '\x02'))
+    return re.fullmatch(r'\{[^{}]*\}'.join(re.escape(p) for p in parts), interpolated) is not None
 
 
 def mentioned(code, name):
@@ -90,6 +135,21 @@ def mentioned(code, name):
         local = re.match(r'<\w+>g__(\w+)\|', name)
         return bool(local and re.search(rf'\b{re.escape(local.group(1))}\b', code)) or '=>' in code or 'delegate' in code
     return re.search(rf'\b{re.escape(name)}\b', code) is not None
+
+
+def accounted(owner, name, code):
+    if owner.startswith('<'):
+        return True                               # display classes, state machines, <>c
+    if name == '.ctor':
+        if owner == 'Object' or owner in DELEGATE_TYPES or owner.endswith(('Delegate', 'Handler', 'Callback')):
+            return True
+        if re.search(rf'\b{re.escape(owner)}\b|\bbase\s*\(|\bthis\s*\(|\bnew\s*\(', code):
+            return True
+    for names, owner_pat, construct in CONSTRUCTS:
+        if name in names and (owner_pat is None or re.search(owner_pat, owner)) \
+                and (construct is None or re.search(construct, code)):
+            return True
+    return mentioned(code, name)
 
 
 def main():
@@ -114,15 +174,28 @@ def main():
     in_calls, in_strings, in_types = evidence_items(read(inlined))
     # the restored methods' own types (class-init guards, statics of the same class) need no mention
     owners = {short(m)[0] for m in re.findall(r'^// ([\w.<>,`|]+\$\$\S+)$', text, re.M)}
-    plain = re.sub(r'//[^\n]*|/\*.*?\*/', '', code, flags=re.S)
+
+    lits = csharp_literals(code)
+    # code without comments, string contents blanked so that their text is not taken for names ($"" stays)
+    bare = TOKENS.sub(lambda m: m.group(1)[:m.group(1).index('"')] + '""' if m.group(1) and '"' in m.group(1)
+                      else ' ', code)
+
     missing_calls = sorted(full for (owner, name), full in calls.items()
-                           if name not in IMPLICIT and (owner, name) not in in_calls and not mentioned(plain, name)
-                           and not (name.startswith('<') and owner.startswith('<')))
-    lits = csharp_literals(plain)
-    missing_str = sorted(s for s in strings if s and s not in lits and s not in plain and s not in in_strings)
-    invented = sorted(s for s in lits if s and s not in strings and s not in in_strings and not re.fullmatch(r'\{\d+\}', s))
+                           if (owner, name) not in in_calls and not accounted(owner, name, bare))
+
+    plain = {t for t, interp in lits if not interp}
+    interp = [t for t, i in lits if i]
+    pieces = {s for t in interp for s in segments(t)}
+    native = strings | in_strings
+    missing_str = sorted(s for s in strings
+                         if s and s not in in_strings and s not in plain and s not in pieces
+                         and not any(template_matches(s, t) for t in interp))
+    invented = sorted({t for t in plain if t and t not in native} |
+                      {t.replace('\x01', '{{').replace('\x02', '}}') for t in interp
+                       if not any(template_matches(s, t) for s in native)
+                       and any(p and p not in native for p in segments(t))})
     unnamed = sorted(t for t in types if t and t not in IMPLICIT_TYPES and t not in owners and t not in in_types
-                     and not t.startswith('<') and '__' not in t and not re.search(rf'\b{re.escape(t)}\b', plain))
+                     and not t.startswith('<') and '__' not in t and not re.search(rf'\b{re.escape(t)}\b', bare))
     report = [('native calls not reflected in the C# (if one belongs to a callee that was inlined, '
                'pass that callee\'s body with --inlined)', missing_calls),
               ('native string literals missing from the C#', [json.dumps(s, ensure_ascii=False) for s in missing_str]),
