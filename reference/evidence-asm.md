@@ -42,7 +42,7 @@ Annotations after `;`:
 
 After the listing:
 
-- `unnamed native functions called here`: call count and first instructions of each `sub_`. Identify them by behaviour with [runtime.md](runtime.md).
+- `unnamed native functions called here`: call count and first instructions of each `sub_`, plus `[creates XException]` when the helper builds that runtime exception (null, bounds, division, cast and array-store throw helpers). Identify the rest by call-site shape with [runtime.md](runtime.md).
 - `managed callees`: the C# declaration of each called method, including default argument values that explain constant arguments.
 
 ## Calling conventions
@@ -58,6 +58,8 @@ IL2CPP adds a hidden last argument, `const MethodInfo*` (often null for non-gene
 | Larger struct return | caller memory in x8 | hidden pointer as the first argument, returned in rax | hidden pointer in rdi |
 
 So on Windows a method returning `Vector3` takes the result address in rcx and shifts the real arguments right; on Android it returns in s0, s1, s2.
+
+On AArch64 a float-only struct of up to four members (same type) takes consecutive float registers, after the float arguments before it: `M(float a, Vector3 b, double c)` receives a in s0, b in s1–s3, c in d4. If too few registers remain, the whole struct goes on the stack. A struct of three doubles returns in d0–d2.
 
 ## Compiler artifacts
 

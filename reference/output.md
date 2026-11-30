@@ -7,6 +7,8 @@
 3. Notes, one line each, only for decisions a reader could not see in the code: an inlined callee restored as a call, a shared (ICF) body, an enum mapping, a reconstructed local name that matters, a vector expression whose exact form is uncertain.
 4. The `scripts/reconcile.py` result, or the reason it could not be run.
 
+When several C# forms compile to the same native code (two `throw` statements or one with a conditional argument, a cast on each branch or on the merged value, `return` inside or after a `try` that cannot throw), write the form that mirrors the native structure most directly. That is not a hole and needs no note.
+
 Return each requested method before starting the next. Lambdas, local functions and state-machine bodies belong inside the method they came from.
 
 ## Names

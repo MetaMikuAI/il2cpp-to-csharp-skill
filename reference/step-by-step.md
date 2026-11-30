@@ -56,6 +56,6 @@ Work from the top of the method down:
 
 ## 7. Check
 
-- Run `python scripts/reconcile.py restored.cs evidence.txt helper1.txt ...`. For every reported item, either fix the C# or explain in a note why it is not a source-level call or string.
+- Run `python scripts/reconcile.py restored.cs evidence.txt helper1.txt ...`. Add `--inlined callee.txt` with the body of each callee whose inlined code you restored as a call. For every reported item, either fix the C# or explain in a note why it is not a source-level call or string.
 - Compare against the evidence once more: each `if` condition, each loop exit, the order of calls, and every constant.
 - List the holes.

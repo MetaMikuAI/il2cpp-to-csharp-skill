@@ -37,7 +37,7 @@ Native helpers are unnamed in shipped binaries. Identify them by call-site shape
 | Element class of the target array compared with the stored value's class; on mismatch a helper that throws | array covariance store check | a plain `a[i] = v` |
 | After an inline search of `interfaceOffsets` fails; returns a vtable entry | interface method resolution | interface call (see [calls.md](calls.md)) |
 
-Treat `il2cpp_*` names, `Il2CppExceptionWrapper` and `__cxa_*` imports as supporting evidence, never as permission to delete a whole helper that also does other work.
+`il2cpp_asm.py` lists each unnamed helper with `[creates XException]` when the helper builds a runtime exception by name: that settles null, bounds, division, cast and array-store throw helpers. Treat `il2cpp_*` names, `Il2CppExceptionWrapper` and `__cxa_*` imports as supporting evidence, never as permission to delete a whole helper that also does other work.
 
 ## Checks inserted by IL2CPP
 
@@ -45,7 +45,7 @@ Treat `il2cpp_*` names, `Il2CppExceptionWrapper` and `__cxa_*` imports as suppor
 - **Bounds checks** on array element access. Drop them.
 - **Casts** on sealed classes compare `klass` with the target TypeInfo directly; on other classes they compare `typeHierarchy[depth-1]` after a depth test; interfaces go through a helper. A null input passes a cast. If the result is kept or null-tested it is `as` / `is`; if failure throws it is `(T)x`.
 - **Array stores** of references into arrays whose element type is not sealed check covariance. Drop the check.
-- **Integer division** is not checked for zero unless the project enabled that option; `checked` arithmetic shows as overflow tests followed by a throw helper.
+- **Integer division** is checked only if the build enabled it (`--enable-divide-by-zero-check`): a zero test on the divisor leading to a DivideByZeroException helper. Drop it. `checked` arithmetic shows as overflow tests followed by an OverflowException helper: keep `checked(...)`.
 
 ## Statics and class initialization
 
@@ -55,8 +55,10 @@ A static field access loads the class's TypeInfo, may run the class-init guard, 
 
 - `throw new E(args)`: allocation, `.ctor` call, raise helper whose MethodInfo argument names the method whose code threw. When that MethodInfo names a different method than the one being restored, the throw came from an inlined callee (see [calls.md](calls.md)).
 - `throw;` inside a catch: a rethrow helper with the caught exception.
-- **try/catch.** Android (clang): a landing pad calls `__cxa_begin_catch`, reads the managed exception from the wrapper, compares its class with each catch type, and rethrows when none matches. Windows (MSVC): catch funclets. The catch type is the TypeInfo the code tests against.
-- **try/finally.** The finally body is emitted on the normal path and again on the exceptional path, which ends in a rethrow. Write it once.
+- **try/catch on Android (clang).** Managed exceptions travel as C++ exceptions wrapping the managed object. A landing pad receives the unwind object (x0) and a selector (w1); `cmp w1, #N` picks the handler. `__cxa_begin_catch(x0)` returns the wrapper, whose first field is the managed exception; its `klass` is tested against the catch clause's TypeInfo with a type-test helper. Match: `__cxa_end_catch`, then the handler code. No match: the wrapper is thrown again (`__cxa_allocate_exception` + `__cxa_throw`, or a rethrow helper).
+- **try/catch on Windows (MSVC).** Handlers are catch funclets (see [evidence-asm.md](evidence-asm.md)); the type test inside them works the same way.
+- **try/finally.** The finally body is either duplicated on the normal and exceptional paths, or shared: the normal path enters it with "no exception" (0) in a register, the catch-all landing pad stores the caught managed exception in that register and jumps to the same code, and after the body a non-null saved exception is rethrown. Write the finally once.
+- **Optimizer moves around try regions.** Calls the C++ compiler proves cannot throw may sit outside the native try range, and identical tails are merged across paths: `return F(v);` at the end of a try and `return F(-1);` in a catch can become one tail call that receives v or -1. Restore one copy per source path (in the try and in the catch); a single call after the try/catch is only equivalent when the call cannot throw.
 - `lock (o) { ... }`: `Monitor.Enter(o, ref taken)`, body, then in the finally `if (taken) Monitor.Exit(o)`.
 - `using (var r = ...) { ... }`: finally with `if (r != null) r.Dispose()` (often an interface call).
 - `foreach` over `List<T>`, `Dictionary<,>` and other struct enumerators: `GetEnumerator()` into a stack struct, a `MoveNext()` loop, `Current` (often inlined into a field read of the enumerator), and `Dispose()` in a finally. Over an array, `foreach` compiles to an index loop; either C# form is equivalent.

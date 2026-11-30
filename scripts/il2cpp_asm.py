@@ -17,7 +17,8 @@ Annotations after ';':
   TypeInfo, Il2CppType, MethodInfo or string slot names (from script.json); managed callees;
   imports and exported il2cpp_* functions; float/double constants; decoded switch tables;
   'vtable slot N' on loads through a klass pointer. 'sub_XXXX' is an unnamed native function:
-  the summary at the end shows its first instructions so it can be identified by behaviour.
+  the summary at the end shows its first instructions and, for throw helpers, the exception
+  type it creates, so it can be identified.
   The lazy metadata-initialization prologue is folded into one line.
 
 Dependency: capstone (pip install capstone). Everything else is the standard library.
@@ -658,7 +659,7 @@ class Annotator:
         flag = out[flag_idx][3]
         store = next((i for i in range(flag_idx + 1, min(len(out), flag_idx + 400))
                       if out[i][3] == flag and out[i][4] in ('mov', 'strb')), None)
-        branch = next((i for i in range(flag_idx + 1, min(len(out), flag_idx + 5))
+        branch = next((i for i in range(flag_idx + 1, min(len(out), flag_idx + 10))
                        if out[i][4] in ('jne', 'tbnz', 'cbnz', 'b.ne')), None)
         if store is None or branch is None:
             return out
@@ -670,6 +671,59 @@ class Annotator:
         line = (body[0][0], f'{body[0][0]:8x}  ...     [{len(body)} instructions: lazy metadata init via '
                 f'{calls.pop()}, then flag set] ' + '; '.join(dict.fromkeys(names)), None, None, 'fold')
         return out[:branch + 1] + [line] + out[store + 1:]
+
+
+PROLOGUE = re.compile(r'^(str x30, \[sp, #-|stp x\d+, x30, \[sp|stp x29, x30|paciasp|sub sp, sp)')
+
+
+def trivial(img, md, t):
+    """A leaf that returns within a few instructions (a small initializer), not worth following."""
+    for i in list(md.disasm(img.read(t, 48), t))[:8]:
+        if i.mnemonic in ('bl', 'b', 'call', 'jmp', 'br', 'blr'):
+            return False
+        if i.mnemonic == 'ret':
+            return True
+    return False
+
+
+def chain_strings(img, md, t, depth=6, budget=24):
+    """Names of exceptions a helper creates, found by following its first call down a few levels.
+    Runtime throw helpers load the exception's namespace and name ("System", "NullReferenceException")."""
+    for _ in range(depth):
+        found, page, nxt = [], {}, None
+        ins = list(md.disasm(img.read(t, budget * 8), t))[:budget]
+        for k, i in enumerate(ins):
+            ops, addr = i.op_str, None
+            if img.arch == 'arm64':
+                if i.mnemonic == 'adrp':
+                    page[ops.split(',')[0]] = int(ops.split('#')[1], 16)
+                m = re.match(r'(x\d+), (x\d+), #0x([0-9a-f]+)$', ops)
+                if i.mnemonic == 'add' and m and m.group(2) in page:
+                    addr = page[m.group(2)] + int(m.group(3), 16)
+            elif i.mnemonic == 'lea':
+                addr = rip_target(i)
+            if addr:
+                b = img.read(addr, 80).split(b'\0')[0]
+                if len(b) >= 4 and all(32 <= c < 127 for c in b):
+                    found.append(b.decode())
+            if i.mnemonic in ('ret', 'br', 'int3') or i.mnemonic in ('b', 'jmp') and nxt is not None:
+                break
+            if i.mnemonic in ('bl', 'b', 'call', 'jmp') and ops.lstrip('#').startswith('0x'):
+                target = int(ops.lstrip('#'), 16)
+                if nxt is None and not trivial(img, md, target):
+                    nxt = target
+                after = ins[k + 1] if k + 1 < len(ins) else None
+                # a call that never returns ends the function; the next bytes belong to another one
+                if i.mnemonic in ('b', 'jmp') or after is None or after.mnemonic == 'int3' \
+                        or PROLOGUE.match(f'{after.mnemonic} {after.op_str}'):
+                    break
+        names = [f for f in found if f.endswith('Exception')]
+        if names:
+            return names
+        if nxt is None:
+            return []
+        t = nxt
+    return []
 
 
 # ---------------------------------------------------------------- driver
@@ -743,7 +797,9 @@ def main():
             if body and body[0].mnemonic in ('b', 'jmp') and body[0].op_str.lstrip('#').startswith('0x'):
                 u = int(body[0].op_str.lstrip('#'), 16)
                 body = body[:1] + list(ann.md.disasm(img.read(u, 24), u))[:4]
-            print(f'//   sub_{t:x} x{n}: ' + ' | '.join(f'{b.mnemonic} {b.op_str}'.strip() for b in body))
+            refs = chain_strings(img, ann.md, t)
+            print(f'//   sub_{t:x} x{n}: ' + ' | '.join(f'{b.mnemonic} {b.op_str}'.strip() for b in body)
+                  + (f'   [creates {", ".join(dict.fromkeys(refs))}]' if refs else ''))
     if dump and ann.callees:
         print('// managed callees (dump.cs):')
         for t, name in ann.callees.items():

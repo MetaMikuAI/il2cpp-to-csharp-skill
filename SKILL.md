@@ -38,7 +38,7 @@ Everything below applies to all sources. Knowledge about IL2CPP itself lives in 
 4. **Recover calls**: direct, virtual (slot to `dump.cs` `Slot:`), interface, generic shared code, delegates, and callees the compiler inlined. See [reference/calls.md](reference/calls.md).
 5. **Rebuild source constructs** from their lowered shape, using the trigger table below.
 6. **Write the C#** following [reference/output.md](reference/output.md), marking holes.
-7. **Reconcile**: save the evidence you used and run `python scripts/reconcile.py restored.cs evidence1.txt [...]`. Fix or explain every item it reports. A clean report does not prove conditions, order or arithmetic: re-read those against the evidence.
+7. **Reconcile**: save the evidence you used and run `python scripts/reconcile.py restored.cs evidence1.txt [...] [--inlined callee.txt ...]` (`--inlined`: bodies of callees whose inlined code you wrote as calls). Fix or explain every item it reports. A clean report does not prove conditions, order or arithmetic: re-read those against the evidence.
 
 ## Hard rules
 

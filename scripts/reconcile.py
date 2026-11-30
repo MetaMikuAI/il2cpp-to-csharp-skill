@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check restored C# against the native evidence it was restored from.
 
-usage: reconcile.py RESTORED.cs EVIDENCE [EVIDENCE ...]
+usage: reconcile.py RESTORED.cs EVIDENCE [EVIDENCE ...] [--inlined CALLEE_EVIDENCE ...]
 
 EVIDENCE is text that names what the native code touches: il2cpp_asm.py output, or IDA /
 Ghidra pseudo-C with Il2CppDumper names applied. Pass the method and every helper body
 (lambdas, local functions, MoveNext) that the C# covers.
+--inlined takes the bodies of callees whose code was inlined into the method and which the
+C# writes as calls: what they touch is accounted for by those calls.
 
 Reports, for the C# author to fix or explain:
   - managed methods the native code calls but the C# never mentions
@@ -32,7 +34,8 @@ IMPLICIT = {
     'Concat', 'Format', 'get_Chars', 'get_Length', 'GetTypeFromHandle', 'InitializeArray',
     'get_HasValue', 'get_Value', 'GetValueOrDefault', 'Equals', 'GetHashCode', 'ToString',
 }
-IMPLICIT_TYPES = {'Object', 'String', 'Int32', 'Single', 'Boolean', 'Type', 'Action', 'Func', 'Exception'}
+IMPLICIT_TYPES = {'Object', 'String', 'Int32', 'Single', 'Boolean', 'Type', 'Action', 'Func', 'Exception',
+                  'IDisposable', 'IEnumerator', 'IEnumerable', 'IAsyncStateMachine', 'Monitor'}
 
 
 def short(member):
@@ -90,25 +93,38 @@ def mentioned(code, name):
 
 
 def main():
-    if len(sys.argv) < 3:
+    args = sys.argv[1:]
+    inlined = []
+    if '--inlined' in args:
+        i = args.index('--inlined')
+        inlined, args = args[i + 1:], args[:i]
+    if len(args) < 2:
         sys.exit(__doc__)
-    with open(sys.argv[1], encoding='utf-8') as f:
+
+    def read(paths):
+        text = ''
+        for p in paths:
+            with open(p, encoding='utf-8', errors='replace') as f:
+                text += f.read() + '\n'
+        return text
+    with open(args[0], encoding='utf-8') as f:
         code = f.read()
-    text = ''
-    for p in sys.argv[2:]:
-        with open(p, encoding='utf-8', errors='replace') as f:
-            text += f.read() + '\n'
+    text = read(args[1:])
     calls, strings, types = evidence_items(text)
+    in_calls, in_strings, in_types = evidence_items(read(inlined))
+    # the restored methods' own types (class-init guards, statics of the same class) need no mention
+    owners = {short(m)[0] for m in re.findall(r'^// ([\w.<>,`|]+\$\$\S+)$', text, re.M)}
     plain = re.sub(r'//[^\n]*|/\*.*?\*/', '', code, flags=re.S)
     missing_calls = sorted(full for (owner, name), full in calls.items()
-                           if name not in IMPLICIT and not mentioned(plain, name)
+                           if name not in IMPLICIT and (owner, name) not in in_calls and not mentioned(plain, name)
                            and not (name.startswith('<') and owner.startswith('<')))
     lits = csharp_literals(plain)
-    missing_str = sorted(s for s in strings if s and s not in lits and s not in plain)
-    invented = sorted(s for s in lits if s and s not in strings and not re.fullmatch(r'\{\d+\}', s))
-    unnamed = sorted(t for t in types if t and t not in IMPLICIT_TYPES and not t.startswith('<')
-                     and '__' not in t and not re.search(rf'\b{re.escape(t)}\b', plain))
-    report = [('native calls not reflected in the C#', missing_calls),
+    missing_str = sorted(s for s in strings if s and s not in lits and s not in plain and s not in in_strings)
+    invented = sorted(s for s in lits if s and s not in strings and s not in in_strings and not re.fullmatch(r'\{\d+\}', s))
+    unnamed = sorted(t for t in types if t and t not in IMPLICIT_TYPES and t not in owners and t not in in_types
+                     and not t.startswith('<') and '__' not in t and not re.search(rf'\b{re.escape(t)}\b', plain))
+    report = [('native calls not reflected in the C# (if one belongs to a callee that was inlined, '
+               'pass that callee\'s body with --inlined)', missing_calls),
               ('native string literals missing from the C#', [json.dumps(s, ensure_ascii=False) for s in missing_str]),
               ('C# string literals with no native source (invented?)', [json.dumps(s, ensure_ascii=False) for s in invented]),
               ('types used natively but never named in the C# (check casts, new, static access)', unnamed)]
